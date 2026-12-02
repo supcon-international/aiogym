@@ -8,48 +8,37 @@ import math
 import shutil
 import subprocess
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from aiogym.core.io import jsonable, write_json
-from aiogym.scenarios._metrics import DEFAULT_SETTLING_FRACTION, REGULATION_SUCCESS_CRITERION
-from aiogym.rl.algorithms import (
-    TrainingStep,
-    get_algorithm,
-    resolve_algorithm_kwargs,
-)
+from aiogym.rl.algorithms import DEFAULT_VALIDATION_SEEDS, TrainingStep, get_algorithm
 from aiogym.rl.behavior_cloning import load_demonstrations
 from aiogym.rl.datasets import load_training_dataset, training_dataset_metadata
 
 from ._metadata import environment_metadata, validate_environment_compatibility
-from ._comparison_svg import render_trajectory_svg
+from ._plots import plot_training_curve, render_trajectory_svg
 from ._checkpoint import (
     CHECKPOINT_SCHEMA_VERSION,
-    backend_runtime_metadata,
     load_checkpoint,
     load_training_checkpoint,
     save_checkpoint,
 )
 from .evaluate import (
+    TRAINING_EVALUATION_SCHEMA_VERSION,
     _evaluate,
+    _finite_field,
+    _integer_field,
+    _validation_rows,
     _validation_summary,
 )
-from .training_curve import (
-    TRAINING_CURVE_SCHEMA_VERSION,
-    TRAINING_EVALUATION_SCHEMA_VERSION,
-    LEGACY_EVALUATION_SCHEMAS,
-    _legacy_control_metrics,
-    _load_curve,
-    _validate_curve,
-    _validation_rows,
-    plot_training_curve,
-)
 
 
+TRAINING_CURVE_SCHEMA_VERSION = "aiogym.training_curve.v2"
 TRAINING_SCHEMA_VERSION = "aiogym.training.v15"
-DEFAULT_VALIDATION_SEEDS = tuple(range(1_000, 1_020))
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -77,8 +66,7 @@ def train(
     disable validation. Validation variation may be configured independently
     of training; continuation must retain its recorded configuration.
     The caller retains ownership of both environments.
-    The output must be new or empty apart from CLI logs, status, and frozen
-    JSON inputs; existing training artifacts are never overwritten.
+    Supply a new or empty output directory.
     """
 
     if env.unwrapped.benchmark is not None:
@@ -130,22 +118,14 @@ def train(
         resolved_seed = checkpoint_seed
         resolved_kwargs = dict(checkpoint_training["algorithm_kwargs"])
         if algorithm_kwargs is not None:
-            requested_resolved_kwargs = resolve_algorithm_kwargs(
-                backend,
-                steps=resolved_steps,
-                values=serialized_kwargs,
-            )
+            requested_resolved_kwargs = backend.effective_kwargs(values=serialized_kwargs)
             if requested_resolved_kwargs != resolved_kwargs:
                 raise ValueError(
                     "continued training algorithm_kwargs must match the checkpoint"
                 )
     else:
         resolved_seed = _nonnegative_integer("seed", 0 if seed is None else seed)
-        resolved_kwargs = resolve_algorithm_kwargs(
-            backend,
-            steps=resolved_steps,
-            values=serialized_kwargs,
-        )
+        resolved_kwargs = backend.effective_kwargs(values=serialized_kwargs)
 
     dataset_path, cloning = _dataset_inputs(
         backend=backend,
@@ -187,18 +167,12 @@ def train(
     directory = Path(output)
     if directory.exists() and not directory.is_dir():
         raise FileExistsError(f"training output is not a directory: {directory}")
-    cli_files = {"train.log", "status.json", "parameters.json", "algorithm-kwargs.json"}
-    if directory.exists() and any(
-        path.name not in cli_files or not path.is_file() or path.is_symlink()
-        for path in directory.iterdir()
-    ):
+    if directory.exists() and any(directory.iterdir()):
         raise FileExistsError(
             f"refusing to create training output in non-empty directory: {directory}"
         )
     directory.mkdir(parents=True, exist_ok=True)
-    _LOGGER.info("Training initialized", extra={
-        "phase": "setup", "initial_steps": initial_steps, "seed": resolved_seed,
-    })
+    _LOGGER.info("Training initialized at step %d with seed %d", initial_steps, resolved_seed)
 
     model = (
         resumed_model
@@ -211,7 +185,7 @@ def train(
     )
     behavior_cloning_report = None
     if cloning is not None:
-        _LOGGER.info("Cloning demonstrations", extra={"phase": "behavior-cloning"})
+        _LOGGER.info("Cloning demonstrations")
         observations, actions, source = demonstration_data
         behavior_cloning_report = backend.behavior_cloning(
             model,
@@ -223,8 +197,6 @@ def train(
             seed=resolved_seed,
             source=source,
         )
-        if not isinstance(behavior_cloning_report, Mapping):
-            raise TypeError("algorithm backend behavior_clone must return a mapping")
     curve_recorder = _TrainingCurveRecorder(
         resolved_record_every,
         initial_steps=initial_steps,
@@ -292,22 +264,21 @@ def train(
                 directory / "training_curve.json", curve_recorder.snapshot(),
                 overwrite=True,
             )
-        if evaluation_recorder is not None:
-            evaluation_recorder.on_step(cumulative)
 
-    _LOGGER.info("Learning from environment", extra={"phase": "training"})
+    _LOGGER.info("Learning from environment")
     actual_steps = backend.learn(
         model,
         steps=resolved_steps,
         dataset=training_dataset,
         on_step=record_step,
+        on_update=evaluation_recorder.on_update if evaluation_recorder is not None else None,
     )
     added_steps = _positive_integer("backend actual_steps", actual_steps)
     total_steps = initial_steps + added_steps
     curve_recorder.finish(total_steps)
     if evaluation_recorder is not None:
         evaluation_recorder.finish(total_steps)
-    _LOGGER.info("Saving final checkpoint", extra={"phase": "saving"})
+    _LOGGER.info("Saving final checkpoint")
     curve = curve_recorder.payload()
     checkpoint = directory / "model.zip"
     save_checkpoint(
@@ -350,15 +321,14 @@ def train(
                 f"training evaluation did not create checkpoint: {best_checkpoint}"
             )
         best_policy = load_policy(best_checkpoint, env=evaluation_env)
-        _LOGGER.info("Evaluating best checkpoint", extra={"phase": "validation"})
+        _LOGGER.info("Evaluating best checkpoint")
         best_evaluation = _evaluate(
             env=evaluation_env,
             policy=best_policy,
             seeds=DEFAULT_VALIDATION_SEEDS,
             include_trajectories=True,
-            include_trajectory_summary=True,
         )
-        _LOGGER.info("Writing training artifacts", extra={"phase": "saving"})
+        _LOGGER.info("Writing training artifacts")
         best_tracking_figure = best_checkpoint.parent / "tracking.svg"
         trajectory_report = {
             "success_criterion": best_evaluation["success_criterion"],
@@ -428,7 +398,7 @@ def train(
             }
         ),
         "evaluation": evaluation_metadata,
-        "runtime": backend_runtime_metadata(backend),
+        "runtime": backend.runtime_metadata(),
         "git_commit": git_commit,
     }
     write_json(directory / "metadata.json", metadata)
@@ -444,7 +414,6 @@ def train(
         curve,
         output=directory / "training_curve.svg",
         evaluation_history=evaluation_history,
-        control_dt=float(env.unwrapped.control_dt),
     )
     return {
         **metadata,
@@ -473,41 +442,73 @@ def train(
     }
 
 
+def _validate_curve(curve: Mapping[str, Any]) -> None:
+    if curve.get("schema_version") != TRAINING_CURVE_SCHEMA_VERSION:
+        raise ValueError(
+            f"training curve schema_version must be {TRAINING_CURVE_SCHEMA_VERSION!r}"
+        )
+    _integer_field(curve, "record_every", minimum=1)
+    initial_steps = _integer_field(curve, "initial_steps", minimum=0)
+    actual_steps = _integer_field(curve, "actual_steps", minimum=1)
+    if actual_steps <= initial_steps:
+        raise ValueError("training curve actual_steps must exceed initial_steps")
+    records = curve.get("records")
+    episodes = curve.get("episodes")
+    if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
+        raise TypeError("training curve records must be a sequence")
+    if not records:
+        raise ValueError("training curve records must not be empty")
+    if not isinstance(episodes, Sequence) or isinstance(episodes, (str, bytes)):
+        raise TypeError("training curve episodes must be a sequence")
+    previous_end = initial_steps
+    for row in records:
+        if not isinstance(row, Mapping):
+            raise TypeError("training curve record must be a mapping")
+        start = _integer_field(row, "start_step", minimum=0)
+        end = _integer_field(row, "end_step", minimum=1)
+        transitions = _integer_field(row, "transition_count", minimum=1)
+        if start != previous_end or end <= start or transitions != end - start:
+            raise ValueError("training curve records must form contiguous step windows")
+        for name in (
+            "mean_reward",
+            "reward_std",
+            "minimum_reward",
+            "maximum_reward",
+        ):
+            _finite_field(row, name)
+        for name in (
+            "completed_episodes",
+            "terminated_episodes",
+            "truncated_episodes",
+        ):
+            _integer_field(row, name, minimum=0)
+        if row["terminated_episodes"] + row["truncated_episodes"] != row["completed_episodes"]:
+            raise ValueError("training curve episode counts are inconsistent")
+        previous_end = end
+    if previous_end != actual_steps:
+        raise ValueError("training curve records must end at actual_steps")
+    previous_episode_end = initial_steps
+    for row in episodes:
+        if not isinstance(row, Mapping):
+            raise TypeError("training curve episode must be a mapping")
+        end = _integer_field(row, "end_step", minimum=1)
+        _integer_field(row, "length", minimum=1)
+        _finite_field(row, "return")
+        if end < previous_episode_end or end > actual_steps:
+            raise ValueError("training curve episode end_step is out of order")
+        if row.get("outcome") not in {"terminated", "truncated"}:
+            raise ValueError(
+                "training curve episode outcome must be terminated or truncated"
+            )
+        previous_episode_end = end
+
+
 def _resume_history(path, training, *, evaluation_env):
-    """Restore the history belonging to this checkpoint, including older runs."""
+    """Restore the history embedded in this checkpoint."""
     step = training["completed_steps"]
-    if "history" in training:
-        history = copy.deepcopy(training["history"])
-    else:
-        # Older containers keep records next to the final checkpoint.
-        directory = path.parent.parent if path.parent.name == "best" else path.parent
-        curve = None
-        if step:
-            curve_path = directory / "training_curve.json"
-            if not curve_path.is_file():
-                raise ValueError(
-                    "checkpoint has no saved training history; keep the original "
-                    f"training_curve.json at {curve_path} to continue without losing records"
-                )
-            curve = _load_curve(curve_path)
-            _validate_curve(curve)
-            curve["records"] = [r for r in curve["records"] if r["end_step"] <= step]
-            curve["episodes"] = [r for r in curve["episodes"] if r["end_step"] <= step]
-            curve["actual_steps"] = step
-        evaluation_path = directory / "evaluation_history.json"
-        evaluation = _load_curve(evaluation_path) if evaluation_path.is_file() else None
-        if evaluation is not None:
-            evaluation["records"] = [r for r in evaluation["records"] if r["step"] <= step]
-            if not any(r["step"] == evaluation["best_step"] for r in evaluation["records"]):
-                evaluation["best_step"] = step
-        history = {
-            "curve": curve,
-            "evaluation": evaluation,
-            "best_checkpoint": (
-                None if path.parent.name == "best"
-                else str(directory / "best/model.zip")
-            ),
-        }
+    if "history" not in training:
+        raise ValueError("checkpoint has no saved training history")
+    history = copy.deepcopy(training["history"])
     if not isinstance(history, dict) or set(history) != {"curve", "evaluation", "best_checkpoint"}:
         raise ValueError("checkpoint training history requires curve, evaluation and best_checkpoint")
     curve, evaluation = history["curve"], history["evaluation"]
@@ -523,26 +524,21 @@ def _resume_history(path, training, *, evaluation_env):
             return history
         raise ValueError("continued training must preserve whether validation is enabled")
     if evaluation is not None:
-        schema = evaluation.get("schema_version")
-        if schema is None or schema not in LEGACY_EVALUATION_SCHEMAS | {TRAINING_EVALUATION_SCHEMA_VERSION}:
-            raise ValueError("unsupported checkpoint validation history schema")
         validation_environment = environment_metadata(evaluation_env)
-        if "environment" in evaluation:
-            if evaluation["environment"] != validation_environment:
-                raise ValueError(
-                    "continued training validation environment must match the saved configuration"
-                )
-        elif any(validation_environment[name] is not None
-                 for name in ("disturbance", "noise", "delay", "fault")):
-            # Older histories were produced when validation channels were disabled.
+        if evaluation.get("environment") != validation_environment:
             raise ValueError(
-                "validation history has no environment metadata; continue with "
-                "disturbance, noise, delay, and fault disabled"
+                "continued training validation environment must match the saved configuration"
             )
-        _validation_rows(
-            evaluation, curve or {"initial_steps": 0, "actual_steps": 0},
-            control_dt=float(evaluation_env.unwrapped.control_dt),
-        )
+        _validation_rows(evaluation, curve or {"initial_steps": 0, "actual_steps": 0})
+        for record in evaluation["records"]:
+            for episode in record["episodes"]:
+                horizon = _integer_field(episode["episode_spec"], "horizon", minimum=1)
+                length = _integer_field(episode, "length", minimum=1)
+                if length > horizon:
+                    raise ValueError("validation episode length exceeds its horizon")
+                for flag in ("terminated", "truncated"):
+                    if not isinstance(episode.get(flag), bool):
+                        raise TypeError(f"validation {flag} must be bool")
         source = history["best_checkpoint"]
         if source is None:
             source = path
@@ -555,33 +551,6 @@ def _resume_history(path, training, *, evaluation_env):
             manifest = json.loads(archive.read("manifest.json"))
         if manifest["policy"]["training"]["completed_steps"] != evaluation["best_step"]:
             raise ValueError("saved best checkpoint does not match the validation history")
-        if schema in LEGACY_EVALUATION_SCHEMAS:
-            # Old validation points remain diagnostics. Only retained weights can
-            # compete under a new rule; a metric history cannot restore a model.
-            available = {evaluation["best_step"]: source, step: path}
-            changed_rule = evaluation.get("settling_fraction") != DEFAULT_SETTLING_FRACTION
-            best = None
-            for record in evaluation["records"]:
-                for episode in record["episodes"]:
-                    if (schema in {"aiogym.training_evaluation.v2", "aiogym.training_evaluation.v3"}
-                        and getattr(evaluation_env.unwrapped.model, "time_unit", "s") == "h"):
-                        episode["metrics"]["energy"] *= 3600
-                    episode["metrics"] = _legacy_control_metrics(
-                        episode, float(evaluation_env.unwrapped.control_dt),
-                    )
-                record.update(_validation_summary(record["episodes"]))
-                if changed_rule:
-                    record["selection_eligible"] = record["step"] in available
-                if _is_better_training_evaluation(record, best):
-                    best = record
-            source = available[best["step"]]
-            evaluation["best_step"] = best["step"]
-            for name in ("mean_return", "median_return", "p10_return", "safe_completion", "control_success"):
-                evaluation[f"best_{name}"] = best[name]
-            evaluation["schema_version"] = TRAINING_EVALUATION_SCHEMA_VERSION
-            evaluation.pop("settling_window", None)
-            evaluation.pop("settling_fraction", None)
-            evaluation["success_criterion"] = REGULATION_SUCCESS_CRITERION
         history["best_checkpoint"] = source
     return history
 
@@ -657,10 +626,12 @@ def _validate_evaluation_env(training_env, evaluation_env, evaluate_every):
             "evaluate_every requires evaluation_env; provide a separate randomized "
             "environment or set evaluate_every=None to disable validation"
         )
-    if evaluation_env is training_env:
+    if evaluation_env.unwrapped is training_env.unwrapped:
         raise ValueError("evaluation_env must be separate from the training env")
     if evaluation_env.unwrapped.benchmark is not None:
         raise ValueError("training evaluation does not accept a Benchmark env")
+    if evaluation_env.unwrapped.continuing:
+        raise ValueError("training evaluation requires an env with continuing=False")
     evaluation_metadata = validate_environment_compatibility(
         environment_metadata(training_env), evaluation_env,
     )
@@ -713,16 +684,17 @@ class _TrainingEvaluationRecorder:
         else:
             self._persist()
 
-    def on_step(self, event: TrainingStep):
-        if event.step % self._evaluate_every == 0:
-            self._evaluate(event.step)
+    def on_update(self, added_steps):
+        step = self._initial_steps + added_steps
+        if step // self._evaluate_every > self._records[-1]["step"] // self._evaluate_every:
+            self._evaluate(step)
 
     def finish(self, actual_steps):
         if not self._records or self._records[-1]["step"] != actual_steps:
             self._evaluate(actual_steps)
 
     def _evaluate(self, step):
-        _LOGGER.info("Validating checkpoint", extra={"phase": "validation"})
+        _LOGGER.info("Validating checkpoint")
         policy = self._backend.policy(
             self._model,
             checkpoint=self._best_checkpoint,
@@ -734,6 +706,7 @@ class _TrainingEvaluationRecorder:
         record = {
             "step": int(step),
             **summary,
+            "episode_length": float(np.mean([episode["length"] for episode in episodes])),
             "episodes": [
                 {
                     "seed": int(episode["seed"]),
@@ -774,7 +747,7 @@ class _TrainingEvaluationRecorder:
                 overwrite=True,
             )
 
-        _LOGGER.info("Validation complete", extra={"phase": "training"})
+        _LOGGER.info("Validation complete")
 
     def _persist(self):
         write_json(
@@ -813,8 +786,6 @@ class _TrainingEvaluationRecorder:
 
 
 def _is_better_training_evaluation(candidate, best):
-    if not candidate.get("selection_eligible", True):
-        return False
     if best is None:
         return True
     if candidate["safe_completion"] != best["safe_completion"]:

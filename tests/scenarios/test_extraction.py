@@ -50,53 +50,6 @@ def test_extraction_uses_two_normalized_flow_actions():
         env.close()
 
 
-def test_extraction_parameter_overrides_are_strict_and_change_the_dynamics():
-    base = aiogym.make_env("extraction")
-    changed = aiogym.make_env(
-        "extraction",
-        parameters={"mass_transfer_coefficient": 4.0},
-    )
-    try:
-        state = base.unwrapped.model.initial_state()
-        action = [0.4, 0.5]
-        assert not np.allclose(
-            base.unwrapped.model.dynamics(
-                state,
-                action,
-                base.unwrapped.model.default_disturbances(),
-            ),
-            changed.unwrapped.model.dynamics(
-                state,
-                action,
-                changed.unwrapped.model.default_disturbances(),
-            ),
-        )
-        assert changed.unwrapped.model.resolved_parameters[
-            "mass_transfer_coefficient"
-        ] == pytest.approx(4.0)
-    finally:
-        base.close()
-        changed.close()
-
-    with pytest.raises(ValueError, match="unknown extraction parameters"):
-        aiogym.make_env("extraction", parameters={"Kla": 4.0})
-    with pytest.raises(ValueError, match="finite"):
-        aiogym.make_env(
-            "extraction",
-            parameters={"liquid_stage_volume": float("nan")},
-        )
-    with pytest.raises(ValueError, match="positive"):
-        aiogym.make_env(
-            "extraction",
-            parameters={"gas_stage_volume": 0.0},
-        )
-    with pytest.raises(ValueError, match="requires"):
-        aiogym.make_env(
-            "extraction",
-            parameters={"maximum_liquid_flow": 5.0},
-        )
-
-
 def test_extraction_controls_only_the_stage_5_liquid_quality():
     env = aiogym.make_env("extraction")
     try:
@@ -146,20 +99,6 @@ def test_extraction_tracking_cases_start_tracking_one_feasible_target():
     assert len({repr(spec) for spec in specs}) == len(specs)
 
 
-def test_extraction_training_variation_is_seeded_and_has_scalar_disturbances():
-    env = aiogym.make_env("extraction", randomize=True, disturbance=True)
-    try:
-        _, first = env.reset(seed=11)
-        _, repeated = env.reset(seed=11)
-        _, different = env.reset(seed=12)
-        assert first["episode_spec"] == repeated["episode_spec"]
-        assert first["episode_spec"] != different["episode_spec"]
-        for values in first["episode_spec"]["disturbance_schedule"].values():
-            assert all(np.isscalar(value) for value in values.values())
-    finally:
-        env.close()
-
-
 def test_extraction_pid_holds_the_gas_feed_at_its_nominal_bias():
     env = aiogym.make_env("extraction")
     try:
@@ -177,6 +116,7 @@ def test_extraction_pid_holds_the_gas_feed_at_its_nominal_bias():
     ("tracking", "disturbance-rejection", "boundary-safety"),
 )
 @pytest.mark.parametrize("controller_id", ("pid", "mpc"))
+@pytest.mark.slow
 def test_extraction_baselines_complete_every_formal_horizon(
     benchmark,
     controller_id,

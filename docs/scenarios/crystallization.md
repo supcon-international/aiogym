@@ -14,11 +14,9 @@ Batch crystallizer: cooling-medium temperature changes nucleation/growth and end
 | Observation | 8 values: 5 normalized states, 2 quality targets, remaining time |
 | Time encoding | `t_remaining / (100 s + t_remaining)`; distinguishes 50 s / 100 s batches |
 | Disturbances | Growth/nucleation multipliers and solubility bias; hidden from policy |
-| Timing | Control `1 s`; integration substep ≤ `0.02 s` |
+| Timing | Control `1 s` |
 
 Observation delay includes targets and clock; the clock receives no sensor noise.
-Older seven-observation policies/datasets and `regulation` results do not match
-this batch interface; retrain/recollect for the current task.
 
 ## Default task and batch semantics
 
@@ -28,10 +26,6 @@ this batch interface; retrain/recollect for the current task.
 | Default target | `(CV, mean size) = (0.727343, 11.392945 um)`, generated with constant action `0.85` |
 | Tracking / training horizon | `50 steps = 50 s` |
 | Randomized tracking target | Endpoint generated with constant action sampled in `0.80–0.90` |
-| Evaluated controller | Chooses its own action each step; target-generation action is saved only as episode information |
-
-`tracking_steady_state_action()` and `tracking_steady_state_state()` return no
-solution: the population moments continue evolving under admissible actions.
 
 ## Reward and success
 
@@ -45,7 +39,7 @@ Safety penalty = 100, with immediate batch termination
 |---|---|
 | Success | Safe complete batch; final errors ≤ `0.01 CV` and `0.07 um` |
 | Intermediate quality | No prescribed trajectory or intermediate target-success requirement |
-| Normal ending | `terminated=True`, `truncated=False`; `terminal_at_horizon=True`, no bootstrap beyond batch |
+| Normal ending | `terminated=True`, `truncated=False` at batch completion |
 | Incomplete evaluation | Cannot succeed; endpoint metrics describe last evaluated state |
 | Endpoint error medians / paired costs | Safe complete batches only |
 
@@ -83,8 +77,7 @@ remaining batch endpoint objective.
 Ranking: **safe completion → endpoint success → terminal quality cost**. Standard cases: seeds `0–19`.
 [Shared evaluation rules](../user-guide.md#metrics-and-ranking).
 
-<details>
-<summary>Case sampling and recovery windows</summary>
+### Test conditions
 
 | Setting | Range / rule |
 |---|---|
@@ -94,18 +87,15 @@ Ranking: **safe completion → endpoint success → terminal quality cost**. Sta
 | Boundary target generation | Constant action sampled in `0.10–0.50` |
 | Duration contract | Disturbance/boundary targets belong to 100 s endpoints; shortening the batch changes the task |
 
-</details>
-
 ## Parameters and model scope
 
-Query `aiogym.list_parameters("crystallization")` or the configured `env.describe()["parameters"]`.
+Query `aiogym.list_parameters("crystallization")` or `env.parameters` on an existing environment.
 
 | Constraint / scope | Meaning |
 |---|---|
-| State safety | Nonnegative moments/concentration and declared caps; actual crossing terminates, without state clipping |
+| State safety | Nonnegative moments/concentration within declared bounds; violations terminate the episode |
 | Temperature bounds | Enforced by action mapping |
 | Model scope | Normalized surrogate, not calibrated to a named crystallizer/solute/analyzer/cooling system |
-| Protocol provenance | AIO-Gym finite-batch evaluation, not a reproduction of a published case study |
 
 ## Run this scenario
 

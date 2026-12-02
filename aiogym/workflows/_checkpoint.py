@@ -6,11 +6,10 @@ import os
 import shutil
 import tempfile
 import zipfile
-from collections.abc import Mapping
 from pathlib import Path
 
 from aiogym.core.contracts import policy_metadata, validate_policy
-from aiogym.core.io import canonical_json_bytes, jsonable
+from aiogym.core.io import canonical_json_bytes, jsonable, publish_file
 from aiogym.rl.algorithms import get_algorithm
 
 from ._metadata import environment_metadata, validate_environment_compatibility
@@ -55,7 +54,7 @@ def save_checkpoint(
         manifest = {
             "schema_version": CHECKPOINT_SCHEMA_VERSION,
             "algorithm": backend.id,
-            "runtime": backend_runtime_metadata(backend),
+            "runtime": backend.runtime_metadata(),
             "environment": environment_metadata(env),
             "policy": policy,
         }
@@ -69,9 +68,7 @@ def save_checkpoint(
             archive.write(payload, arcname=_PAYLOAD_NAME)
         with archive_path.open("rb") as stream:
             os.fsync(stream.fileno())
-        if target.exists() and not overwrite:
-            raise FileExistsError(f"refusing to overwrite checkpoint: {target}")
-        os.replace(archive_path, target)
+        publish_file(archive_path, target, overwrite=overwrite)
     return target
 
 
@@ -116,7 +113,6 @@ def _load_checkpoint_model(checkpoint, *, env, training_algorithm=None):
                 manifest = _read_manifest(archive)
                 actual = validate_environment_compatibility(
                     manifest["environment"], env,
-                    allow_legacy=manifest["schema_version"] == "aiogym.checkpoint.v2",
                 )
                 backend = get_algorithm(manifest["algorithm"])
                 if training_algorithm is not None:
@@ -125,8 +121,6 @@ def _load_checkpoint_model(checkpoint, *, env, training_algorithm=None):
                             f"checkpoint algorithm {manifest['algorithm']!r} does "
                             f"not match requested algorithm {training_algorithm!r}"
                         )
-                    if "policy_interface" not in manifest["environment"]:
-                        actual.pop("policy_interface")
                     _validate_training_environment(manifest["environment"], actual)
                 with archive.open(_PAYLOAD_NAME) as source, payload.open(
                     "wb"
@@ -146,13 +140,6 @@ def _validate_training_environment(expected, actual) -> None:
             raise ValueError(
                 f"checkpoint {field} is incompatible with the training environment"
             )
-
-
-def backend_runtime_metadata(backend) -> dict:
-    runtime = backend.runtime_metadata()
-    if not isinstance(runtime, Mapping):
-        raise TypeError("algorithm backend runtime_metadata must return a mapping")
-    return jsonable(dict(runtime))
 
 
 def _checkpoint_path(checkpoint) -> Path:
@@ -179,7 +166,7 @@ def _read_manifest(archive) -> dict:
             "checkpoint manifest requires schema_version, algorithm, runtime, "
             "environment, and policy"
         )
-    if manifest["schema_version"] not in {"aiogym.checkpoint.v2", CHECKPOINT_SCHEMA_VERSION}:
+    if manifest["schema_version"] != CHECKPOINT_SCHEMA_VERSION:
         raise ValueError(
             f"checkpoint schema_version must be {CHECKPOINT_SCHEMA_VERSION}"
         )
@@ -214,7 +201,6 @@ def _validated_training_state(value) -> dict:
 
 __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
-    "backend_runtime_metadata",
     "load_checkpoint",
     "load_training_checkpoint",
     "save_checkpoint",

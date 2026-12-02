@@ -6,7 +6,6 @@ On this page: [Install](#1-install-aio-gym) · [Example](#2-understand-the-examp
 | -------------------------------------------------------- | --------------------------------------------- |
 | Train with AIO-Gym's built-in algorithms                 | Follow this guide                             |
 | Use your own training code or evaluate an external model | [External algorithms](external-algorithms.md) |
-| Run terminal commands or manage training jobs            | [CLI guide](cli.md)                           |
 
 ## 1. Install AIO-Gym
 
@@ -44,6 +43,12 @@ python -c "import aiogym; print(aiogym.__version__)"
 
 The last command should print a version number. If PowerShell blocks activation, use `.\.venv\Scripts\python.exe` in place of `python` below. For projects using only simulation and classical controllers, `python -m pip install .` is sufficient.
 
+If `pip` is not found, use `python -m pip` in the active environment. A missing
+module such as `scipy` usually means a different Python environment is running:
+activate the project's `.venv`, then repeat `python -m pip install ".[rl]"` if
+dependencies are missing there. Check the interpreter with
+`python -c "import sys; print(sys.executable)"`.
+
 ## 2. Understand the example
 
 Train SAC on the fired-heater simulation and compare it with PID and MPC. The policy adjusts air and fuel to bring oxygen and outlet temperature to their targets.
@@ -59,7 +64,7 @@ The [Heater guide](scenarios/heater.md) gives the physical variables, ranges, an
 
 ## 3. Train and compare
 
-Use a new `experiment` name for each fresh training run so its output directories do not contain results from an earlier run.
+`aiogym.train()` requires a new or empty output directory for each run, including continuation. Choose a new `experiment` name before running this example again.
 
 ```python
 from pathlib import Path
@@ -74,9 +79,9 @@ algorithm_settings = {}
 record_interval = 500
 validation_interval = 5_000
 
-root = Path("runs") / scenario.replace("_", "-")
-run = root / "training" / algorithm / experiment / "seed-0"
-output = root / "demos" / experiment
+root = Path("runs/_scratch") / experiment / scenario.replace("_", "-")
+run = root / "training" / algorithm / "seed-0"
+output = root / "comparison"
 
 print("Training; progress will be recorded under:", run.resolve(), flush=True)
 with (
@@ -116,7 +121,7 @@ print("Comparison figure:", (output / "comparison.svg").resolve())
 | Validation | The same 20 cases, seeds `1000–1019`, select the best saved model during training     |
 | Comparison | `benchmark="tracking"` tests all policies on the same 20 held-out cases, seeds `0–19` |
 
-Training and validation use separate environment instances: validation calls `reset()` and runs complete episodes, which would interrupt an ongoing training episode if they shared an instance.
+Create separate environments for training and validation, as shown above.
 
 A checkpoint is a saved model. This example evaluates the **best** checkpoint selected by validation; the **final** checkpoint also saves the training state needed for continuation.
 
@@ -197,6 +202,10 @@ Validation selects the best checkpoint by **safe completion → control success 
 
 The separate validation environment must use `randomize=True` and match the training scenario, parameters, reward, and observation/action interface. Noise, delay, faults, and disturbances may differ to test robustness. To disable validation, set `evaluate_every=None`, omit `evaluation_env` from `train()`, and evaluate `trained["checkpoint"]` instead of `trained["best_checkpoint"]`.
 
+Validation uses reset seeds 1000–1019. AIO-Gym skips these seeds when it seeds the training environment, including on continuation. For example, a training seed of 1000 initializes the model with 1000 and the environment with 1020. Supply offline data from separate cases if you use demonstrations or RLPD.
+
+SB3 evaluates the updated policy at the first completed rollout that reaches each validation interval. With a PPO rollout of 2048 steps and `evaluate_every=5000`, the first periodic record is at step 6144. RLPD can validate after each transition. Both workflows also record the initial policy and evaluate the final policy at its actual step count.
+
 ### Inspect training progress
 
 | File in the training directory                  | Use                                                               |
@@ -211,14 +220,18 @@ Progress records update at the configured intervals; figures are written at comp
 ```python
 import json
 
-run = Path("runs/heater/training/sac/python-demo-1/seed-0")
+run = Path("runs/_scratch/python-demo-1/heater/training/sac/seed-0")
 curve = json.loads((run / "training_curve.json").read_text())
 print("Recorded steps:", curve["actual_steps"])
 ```
 
-For terminal-managed jobs, [CLI status](cli.md#check-progress-or-diagnose-a-failed-run) also shows logs, process state, and estimated time remaining.
-
 ### Inspect and configure an environment
+
+`list_scenarios()` lists built-in scenarios. To select the experimental [Cascade](experimental/cascade.md)
+simulation, pass `"experimental/cascade"` to `make_env()` or the `list_*()` queries.
+Cascade accepts `control="direct"` (default actuator actions) or `control="setpoint"`
+(setpoints tracked by local PI loops). Use the same control mode for training and evaluation. Inspect `env.actions`, `env.observations`, or
+`list_info(scenario, control="setpoint")` for the selected interface.
 
 ```python
 print(aiogym.list_scenarios())
@@ -229,6 +242,31 @@ with aiogym.make_env("heater", parameters={"outlet_temperature_trip": 425.0}) as
     print(env.actions)        # Action channels and bounds
     print(env.describe())     # Full environment description
 ```
+
+Use `print(...)` for readable tables in scripts and terminals. In Jupyter, put
+`env.observations` on the last line of a cell or use `display(env.observations)`.
+Access individual entries by name, for example `env.actions["fuel_valve"]`.
+
+To change parameters after creating an ordinary environment, pass only the
+changes to `set_parameters()`, then reset before taking another step:
+
+```python
+env = aiogym.make_env("heater")
+observation, info = env.reset(seed=0)
+# Later, start a new episode with updated parameters on the same environment.
+env.set_parameters({"heat_transfer_coefficient": 45_000.0})
+print(env.parameters["heat_transfer_coefficient"])  # 45000.0
+observation, info = env.reset(seed=0)
+env.close()
+```
+
+Only the supplied parameters change, and the new values persist across resets.
+Read values from `env.parameters`; use `set_parameters()` to change them.
+Reset the environment and recreate existing controllers after an update.
+Keep one parameter set throughout each training, collection, or evaluation run.
+
+Fixed benchmarks use their prescribed parameters. For a different observation/action
+interface, create a new environment with the desired settings.
 
 For manual interaction or your own training code, use the [Gymnasium environment API](external-algorithms.md#1-use-the-simulation-environment).
 
@@ -248,7 +286,7 @@ Add these `make_env()` options to the main example's training and/or validation 
 Evaluate the first example's best checkpoint without writing files:
 
 ```python
-checkpoint = Path("runs/heater/training/sac/python-demo-1/seed-0/best/model.zip")
+checkpoint = Path("runs/_scratch/python-demo-1/heater/training/sac/seed-0/best/model.zip")
 with aiogym.make_env("heater", benchmark="tracking") as env:
     policy = aiogym.load_policy(checkpoint, env=env)
     result = aiogym.evaluate(env=env, policies={"sac": policy}, seeds=range(20))
@@ -258,12 +296,12 @@ print(result["evaluations"]["sac"]["aggregate"])
 | Change                          | How                                                                                      |
 | ------------------------------- | ---------------------------------------------------------------------------------------- |
 | Compare several policies        | Add `"pid": "pid"`, `"mpc": "mpc"`, or another loaded policy to `policies`               |
-| Save files as well              | Add `output="runs/heater/demos/saved-model-1"` to `evaluate()`                           |
+| Save files as well              | Add `output="runs/_scratch/saved-model-1/heater"` to `evaluate()`                           |
 | Evaluate your own trained model | Follow [external model evaluation](external-algorithms.md#2-evaluate-the-trained-policy) |
 
 `result` contains metrics and all episode trajectories, whether or not `output` is supplied. If you set `max_steps` for a short diagnostic run, it does not establish full-task performance.
 
-**Choose test conditions:** built-in benchmarks (`tracking`, `disturbance-rejection`, `boundary-safety`) fix parameters, reward, and test cases; they reject custom overrides. For a model trained with custom parameters, omit `benchmark` and create the test environment with the same parameters, reward, and policy interface. Use `randomize=True` for varied test cases; changing seeds alone does not vary a fixed environment. `load_policy()` checks compatibility. Noise, delay, faults, and disturbances may differ for robustness testing.
+**Choose test conditions:** built-in benchmarks (`tracking`, `disturbance-rejection`, `boundary-safety`) fix parameters, reward, and test cases. For a model trained with custom parameters, omit `benchmark` and create the test environment with the same parameters, reward, and observation/action interface. Use `randomize=True` for varied test cases; changing seeds alone does not vary a fixed environment. Noise, delay, faults, and disturbances may differ for robustness testing.
 
 ### Continue training
 
@@ -272,8 +310,8 @@ Set the paths below to your source and destination. This matches the first examp
 ```python
 scenario = "heater"
 algorithm = "sac"
-run = Path("runs/heater/training/sac/python-demo-1/seed-0")
-continued_run = Path("runs/heater/training/sac/python-demo-1-continued/seed-0")
+run = Path("runs/_scratch/python-demo-1/heater/training/sac/seed-0")
+continued_run = Path("runs/_scratch/python-demo-1-continued/heater/training/sac/seed-0")
 with (
     aiogym.make_env(scenario, randomize=True) as training_env,
     aiogym.make_env(scenario, randomize=True) as validation_env,
@@ -286,14 +324,14 @@ with (
 print("Best checkpoint:", continued["best_checkpoint"])
 ```
 
-Keep the original training and validation environment settings, and retain the source run's histories and `best/` directory. Algorithm settings, seed, optimizer, and replay are restored from the checkpoint. Evaluate the newly printed checkpoint using [saved-model evaluation](#evaluate-a-saved-model).
+Keep the original training and validation environment settings. When moving a run, move its whole directory, including `best/`. Training continues from the saved progress. Evaluate the newly printed checkpoint using [saved-model evaluation](#evaluate-a-saved-model).
 
 ### Collect and use a Dataset
 
 Collect PID demonstrations, then read one episode:
 
 ```python
-dataset_path = Path("runs/heater/datasets/pid-20/python-demo-1/seed-0")
+dataset_path = Path("runs/_scratch/python-demo-1/heater/datasets/pid-20/seed-0")
 with aiogym.make_env("heater", randomize=True) as env:
     aiogym.collect(env=env, policy="pid", episodes=20, seed=0, output=dataset_path)
 episode = aiogym.DatasetReader(dataset_path).load_episode(0)
@@ -321,11 +359,11 @@ mpc = aiogym.make_controller(
 result = aiogym.evaluate(env=env, policies={"mpc": mpc}, seeds=range(20))
 ```
 
-`make_controller()` supports `pid`, `mpc`, `hold`, and `random`. For PID/MPC, it combines scenario defaults with your `config`; `env` supplies the model, control interval, and observation/action definitions.
+`make_controller()` supports `pid`, `mpc`, `hold`, and `random`. For PID and MPC, `config` overrides the scenario defaults. For PID, each supplied `kp`, `ki`, or `kd` matrix replaces that gain in full, with one row per actuator and one column per controlled output. If you also supply named `matrix_terms`, they set the starting values for the three matrices.
 
 | Setting                 | Effect                                                                     |
 | ----------------------- | -------------------------------------------------------------------------- |
 | `prediction_horizon=10` | Predict ten control intervals                                              |
 | `solve_every=2`         | Execute two planned actions before replanning; must not exceed the horizon |
 
-MPC uses locally linearized dynamics and RK4 prediction with action bounds, without predicted-state safety constraints. Scenario guides list default controller settings.
+Scenario guides list default controller settings.

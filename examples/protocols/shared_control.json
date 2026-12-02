@@ -1,0 +1,15 @@
+{
+  "kind": "shared_control",
+  "train": [
+    {"scenario": "heater", "benchmark": "tracking", "seeds": [11]},
+    {"scenario": "hvac", "benchmark": "tracking", "seeds": [11]}
+  ],
+  "development": [
+    {"scenario": "heater", "benchmark": "tracking", "seeds": [12]},
+    {"scenario": "hvac", "benchmark": "tracking", "seeds": [12]}
+  ],
+  "test": [
+    {"scenario": "heater", "benchmark": "tracking", "seeds": [13]},
+    {"scenario": "hvac", "benchmark": "tracking", "seeds": [13]}
+  ]
+}

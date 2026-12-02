@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from copy import deepcopy
 import math
 from types import MappingProxyType
@@ -12,44 +12,9 @@ import numpy as np
 
 from aiogym.core.information import state_limit_rules
 
+from aiogym.core.model import resolve_parameters
 from aiogym.core.model import PhysicsModelBase
 
-
-BOM_CONFIGURATION = {
-    "process_tanks": {
-        "count": 3,
-        "material": "acrylic",
-        "dimensions_m": [0.3, 0.3, 0.5],
-        "effective_capacity_m3": 0.045,
-        "wall_thickness_m": 0.01,
-        "bottom_thickness_m": 0.015,
-    },
-    "reservoir": {
-        "role": "constant_level_source_and_return",
-        "dimensions_m": [0.8, 0.5, 0.55],
-        "effective_capacity_m3": 0.18,
-    },
-    "pump": {
-        "id": "P101",
-        "motor_power_w": 370.0,
-        "max_flow_m3s": 25.0 / 60000.0,
-        "rated_max_flow_m3s": 8.0 / 3600.0,
-        "rated_max_head_m": 12.0,
-        "static_head_m": 1.7,
-        "shutoff_head_m": 10.0,
-    },
-    "valves": ["V12", "V23", "V34"],
-    "bypass_valves": ["BV12", "BV23", "BV34"],
-    "flowmeters": [
-        {"id": name, "range_l_min": [0.0, 10.0]}
-        for name in ("FT101", "FT12", "FT23", "FT34")
-    ],
-    "source": (
-        "2026-08-16 45 L redesign with the 2026-08-27 heated-system "
-        "flow path and confirmed 0-10 L/min flowmeter span; final procurement "
-        "list takes precedence"
-    ),
-}
 
 NOMINAL_FLOW_M3S = 3.0 / 60000.0
 TRACKING_ERROR_SCALES = (0.1, 0.1, 0.1)
@@ -126,7 +91,6 @@ class ThreeTankModel(PhysicsModelBase):
         ),
     )
     dt_micro = 0.1
-    energy_scored = True
     parameter_units = MappingProxyType(
         {
             "area": "m^2",
@@ -369,42 +333,38 @@ class ThreeTankModel(PhysicsModelBase):
     def default_setpoint_vector(self):
         return list(self.nominal_steady_state()["y_sp"])
 
-    def default_disturbances(self):
-        return dict(super().default_disturbances())
-
     def _resolved_env(self, env=None):
-        supplied = {} if env is None else dict(env)
+        supplied = self.default_disturbances()
+        supplied.update({} if env is None else env)
         clean = {}
         for row in self.input_disturbances:
             name = row["name"]
             try:
-                value = float(supplied.get(name, row["default"]))
+                value = float(supplied[name])
             except (TypeError, ValueError) as exc:
                 raise ValueError(
-                    f"three_tank disturbance {name!r} must be finite"
+                    f"{self.scenario} disturbance {name!r} must be finite"
                 ) from exc
             if not math.isfinite(value):
-                raise ValueError(f"three_tank disturbance {name!r} must be finite")
+                raise ValueError(f"{self.scenario} disturbance {name!r} must be finite")
             lower, upper = self._environment_bounds[name]
             if value < float(lower) or value > float(upper):
                 raise ValueError(
-                    f"three_tank disturbance {name!r} must be within "
+                    f"{self.scenario} disturbance {name!r} must be within "
                     f"[{lower}, {upper}], got {value}"
                 )
             if row["unit"] == "binary" and value not in (0.0, 1.0):
                 raise ValueError(
-                    f"three_tank disturbance {name!r} must be binary, got {value}"
+                    f"{self.scenario} disturbance {name!r} must be binary, got {value}"
                 )
             clean[name] = value
         return clean
 
     def _resolve_disturbances(self, disturbance_values):
-        return self._resolved_env(super()._resolve_disturbances(disturbance_values))
+        return self._resolved_env(disturbance_values)
 
     def _effective_action(self, action):
         values = self.action_vector(action)
-        if not all(math.isfinite(value) for value in values):
-            raise ValueError("three_tank action values must be finite")
         return [min(max(value, 0.0), 1.0) for value in values]
 
     @staticmethod
@@ -458,8 +418,8 @@ class ThreeTankModel(PhysicsModelBase):
         )
 
     def _dynamics(self, x, action, env):
-        context = self._resolved_env(env)
-        u = self._effective_action(action)
+        context = env
+        u = [min(max(value, 0.0), 1.0) for value in action]
         pump, valves, bypasses, overflows, _ = self._flow_terms(x, u, context)
         q12, q23, q34 = (
             valves[index] + bypasses[index] for index in range(3)
@@ -474,9 +434,6 @@ class ThreeTankModel(PhysicsModelBase):
             (flows_in[index] - flows_out[index]) / self.p["area"][index]
             for index in range(3)
         ]
-
-    def action_slew_limits(self):
-        return None
 
     def observation_schema(self):
         measurement_names = [
@@ -668,76 +625,9 @@ class ThreeTankModel(PhysicsModelBase):
         info["energy_kw"] = self.action_energy_kw(applied, state, disturbances)
         return info
 
-    def physical_io_schema(self):
-        return {
-            "measurements": [
-                *[
-                    {
-                        "name": f"LT{tank}01",
-                        "quantity": f"tank_{tank}_level",
-                        "range_m": [0.0, 0.5],
-                        "signal": "RS485",
-                    }
-                    for tank in (1, 2, 3)
-                ],
-                *[
-                    {
-                        "name": name,
-                        "quantity": quantity,
-                        "range_l_min": [0.0, 10.0],
-                        "signal": "4-20mA / Modbus",
-                    }
-                    for name, quantity in (
-                        ("FT101", "P101_flow"),
-                        ("FT12", "tank_1_to_2_flow"),
-                        ("FT23", "tank_2_to_3_flow"),
-                        ("FT34", "tank_3_to_reservoir_flow"),
-                    )
-                ],
-            ],
-            "actuators": [
-                {"name": "P101", "command": "VFD speed"},
-                {"name": "V12", "command": "valve position"},
-                {"name": "V23", "command": "valve position"},
-                {"name": "V34", "command": "valve position"},
-            ],
-            "disturbance_actuators": [
-                {"name": "BV12", "command": "on/off bypass"},
-                {"name": "BV23", "command": "on/off bypass"},
-                {"name": "BV34", "command": "on/off bypass"},
-            ],
-            "boundary": dict(BOM_CONFIGURATION["reservoir"]),
-        }
-
 
 def _resolved_parameters(defaults, overrides):
-    if overrides is None:
-        supplied = {}
-    elif not isinstance(overrides, Mapping):
-        raise TypeError("parameters must be a mapping or None")
-    else:
-        supplied = dict(overrides)
-    if any(not isinstance(name, str) for name in supplied):
-        raise TypeError("parameter keys must be strings")
-    unknown = sorted(set(supplied) - set(defaults))
-    if unknown:
-        raise ValueError(
-            f"unknown three-tank parameters: {unknown}; available: {sorted(defaults)}"
-        )
-    resolved = deepcopy(defaults)
-    for name, value in supplied.items():
-        default = defaults[name]
-        if isinstance(default, list):
-            if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-                raise TypeError(f"three-tank parameter {name!r} must be a sequence")
-            values = [_finite_number(name, item) for item in value]
-            if len(values) != len(default):
-                raise ValueError(
-                    f"three-tank parameter {name!r} must contain {len(default)} values"
-                )
-            resolved[name] = values
-        else:
-            resolved[name] = _finite_number(name, value)
+    resolved = resolve_parameters(defaults, overrides, scenario="three-tank")
     for name, value in resolved.items():
         values = value if isinstance(value, list) else [value]
         if any(item <= 0.0 for item in values):
@@ -766,17 +656,7 @@ def _resolved_parameters(defaults, overrides):
     return resolved
 
 
-def _finite_number(name, value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"three-tank parameter {name!r} must be numeric")
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"three-tank parameter {name!r} must be finite")
-    return number
-
-
 __all__ = [
-    "BOM_CONFIGURATION",
     "NOMINAL_FLOW_M3S",
     "TRACKING_ERROR_SCALES",
     "ThreeTankModel",

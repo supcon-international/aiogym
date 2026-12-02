@@ -16,6 +16,8 @@ authors = [
 dependencies = [
   "gymnasium>=0.29",
   "numpy>=1.24",
+  "matplotlib>=3.10",
+  "rich>=13.7",
   "scipy>=1.11",
 ]
 
@@ -27,8 +29,6 @@ rl = [
 test = [
   "pytest>=8.0",
 ]
-# Compatibility alias; maintain RL dependencies in one place.
-all = ["aiogym[rl]"]
 dev = [
   "build>=1.2",
   "pytest>=8.0",
@@ -56,14 +56,9 @@ addopts = ["--strict-config", "--strict-markers"]
 markers = [
   "rl: Torch and Stable-Baselines3 tests",
   "e2e: end-to-end pipeline tests",
+  "slow: full-horizon controller regressions run by weekly CI",
 ]
 
-[project.scripts]
-aiogym = "aiogym.cli.main:main"
-
 [tool.setuptools.packages.find]
-include = ["aiogym*"]
+include = ["aiogym*", "experiments", "experiments.cascade.scenario"]
 exclude = ["tests*"]
-
-[tool.setuptools.package-data]
-"aiogym.rl" = ["configs/*.json"]

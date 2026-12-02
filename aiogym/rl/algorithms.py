@@ -9,7 +9,16 @@ from typing import Any, Protocol
 import numpy as np
 
 from aiogym.core.contracts import Policy
-from aiogym.core.io import jsonable
+
+
+DEFAULT_VALIDATION_SEEDS = range(1_000, 1_020)
+
+
+def training_case_seed(index: int) -> int:
+    """Map a training case index onto the seeds outside the fixed validation set."""
+    if index < DEFAULT_VALIDATION_SEEDS.start:
+        return index
+    return index + len(DEFAULT_VALIDATION_SEEDS)
 
 
 @dataclass(frozen=True)
@@ -50,7 +59,6 @@ class AlgorithmBackend(Protocol):
     def effective_kwargs(
         self,
         *,
-        steps: int,
         values: Mapping[str, Any],
     ) -> Mapping[str, Any]: ...
 
@@ -69,7 +77,10 @@ class AlgorithmBackend(Protocol):
         steps: int,
         dataset: Any | None,
         on_step: TrainingStepCallback,
-    ) -> int: ...
+        on_update: Callable[[int], None] | None = None,
+    ) -> int:
+        """Report each transition and, once its rollout is processed, the completed step count."""
+        ...
 
     def save(self, model: Any, payload: Path) -> None: ...
 
@@ -81,7 +92,7 @@ class AlgorithmBackend(Protocol):
 
 
 def list_algorithms() -> tuple[str, ...]:
-    """Return the built-in algorithm names supported by Python and the CLI."""
+    """Return the built-in algorithm names."""
 
     return tuple(sorted(_BUILTIN_BACKENDS))
 
@@ -97,20 +108,6 @@ def get_algorithm(algorithm: str) -> AlgorithmBackend:
         raise ValueError(
             f"algorithm must be one of {', '.join(list_algorithms())}"
         ) from error
-
-
-def resolve_algorithm_kwargs(
-    backend: AlgorithmBackend,
-    *,
-    steps: int,
-    values: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Validate that backend-resolved arguments remain artifact-safe JSON."""
-
-    resolved = backend.effective_kwargs(steps=steps, values=values)
-    if not isinstance(resolved, Mapping):
-        raise TypeError("algorithm backend effective_kwargs must return a mapping")
-    return jsonable(dict(resolved))
 
 
 # Keep the implementations below their shared contracts to avoid circular imports.

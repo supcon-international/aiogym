@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from copy import deepcopy
-from numbers import Real
 from types import MappingProxyType
 from typing import Any
 
@@ -13,6 +12,7 @@ import numpy as np
 
 from aiogym.core.information import state_limit_rules
 
+from aiogym.core.model import resolve_parameters
 from aiogym.core.model import PhysicsModelBase, integrate_process_state
 
 
@@ -187,12 +187,6 @@ class CrystallizationModel(PhysicsModelBase):
         except KeyError as error:
             raise KeyError(f"unknown crystallization parameter {name!r}") from error
 
-    def default_disturbances(self):
-        return dict(super().default_disturbances())
-
-    def action_slew_limits(self):
-        return None
-
     def initial_state(self):
         return [1.0, 15.0, 250.0, 4500.0, 0.90]
 
@@ -289,7 +283,7 @@ class CrystallizationModel(PhysicsModelBase):
 
     def _dynamics(self, state, action, disturbances):
         zeroth, first, second, third, _concentration = (float(value) for value in state)
-        rates = self._kinetics(state, action, self._resolve_disturbances(disturbances))
+        rates = self._kinetics(state, action, disturbances)
         nucleation = float(rates["nucleation_rate"])
         growth = float(rates["growth_rate"])
         independent = float(self.p["size_independent_growth_weight"])
@@ -430,28 +424,7 @@ def _validated_reference(reference):
 
 
 def _resolved_parameters(defaults, overrides):
-    if overrides is None:
-        supplied = {}
-    elif not isinstance(overrides, Mapping):
-        raise TypeError("parameters must be a mapping or None")
-    else:
-        supplied = dict(overrides)
-    if any(not isinstance(name, str) for name in supplied):
-        raise TypeError("parameter keys must be strings")
-    unknown = sorted(set(supplied) - set(defaults))
-    if unknown:
-        raise ValueError(
-            "unknown crystallization parameters: "
-            f"{unknown}; available: {sorted(defaults)}"
-        )
-    resolved = deepcopy(defaults)
-    for name, value in supplied.items():
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f"crystallization parameter {name!r} must be numeric")
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError(f"crystallization parameter {name!r} must be finite")
-        resolved[name] = number
+    resolved = resolve_parameters(defaults, overrides, scenario="crystallization")
     for name in (
         "nucleation_rate_coefficient",
         "nucleation_supersaturation_exponent",

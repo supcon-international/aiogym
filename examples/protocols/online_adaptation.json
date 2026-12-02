@@ -1,0 +1,24 @@
+{
+  "kind": "online_adaptation",
+  "scenario": "three_tank",
+  "devices": {
+    "train": [],
+    "development": [],
+    "test": [
+      {
+        "id": "historical-20000000",
+        "parameters": {
+          "area": [0.08527304493475255, 0.08527304493475255, 0.08527304493475255],
+          "cv_valves": [0.00046447976760265923, 0.0005, 0.0005]
+        }
+      }
+    ]
+  },
+  "adaptation": [{"benchmark": "tracking", "seeds": [1001]}],
+  "test": [
+    {"benchmark": "tracking", "seeds": [1101]},
+    {"benchmark": "disturbance-rejection", "seeds": [1102]}
+  ],
+  "budget_steps": 12,
+  "checkpoints": [0, 3, 6, 9, 12]
+}

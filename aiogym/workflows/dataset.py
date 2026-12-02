@@ -126,7 +126,7 @@ class DatasetWriter:
 
 
 class DatasetReader:
-    """Read Dataset v2/v3/v4, optionally caching validated episodes for training."""
+    """Read Dataset v4, optionally caching validated episodes for training."""
 
     def __init__(self, path: str | Path, *, cache_episodes: bool = False) -> None:
         self.path = Path(path)
@@ -134,7 +134,6 @@ class DatasetReader:
         self._records = tuple(self.metadata["episodes"])
         self._by_id = {row["episode_id"]: row for row in self._records}
         self._cache = {} if cache_episodes else None
-        self._episode_hashes: dict[str, str] = {}
 
     def __len__(self) -> int:
         return len(self._records)
@@ -161,9 +160,8 @@ class DatasetReader:
                 f"dataset episode transition count is inconsistent: {record['episode_id']}"
             )
         digest = _arrays_digest(arrays)
-        if "sha256" in record and record["sha256"] != digest:
+        if record["sha256"] != digest:
             raise ValueError(f"dataset episode content digest mismatch: {record['episode_id']}")
-        self._episode_hashes[record["episode_id"]] = digest
         for array in arrays.values():
             array.setflags(write=False)
         episode_metadata = {
@@ -179,14 +177,7 @@ class DatasetReader:
         """Identify metadata and validated array content, independent of directory/ZIP encoding."""
         for _ in self.iter_episodes():
             pass
-        metadata = {
-            **self.metadata,
-            "episodes": [
-                {**record, "sha256": self._episode_hashes[record["episode_id"]]}
-                for record in self._records
-            ],
-        }
-        return _metadata_digest(metadata)
+        return self.metadata["content_sha256"]
 
     def iter_episodes(self) -> Iterator[DatasetEpisode]:
         for index in range(len(self)):
@@ -264,9 +255,7 @@ def _read_metadata(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
     if not isinstance(payload, dict):
         raise ValueError("dataset metadata must contain a JSON object")
-    if payload.get("schema_version") not in {
-        "aiogym.dataset.v2", "aiogym.dataset.v3", DATASET_SCHEMA_VERSION,
-    }:
+    if payload.get("schema_version") != DATASET_SCHEMA_VERSION:
         raise ValueError(f"unsupported dataset schema; expected {DATASET_SCHEMA_VERSION}")
     for field in (
         "environment",
@@ -311,16 +300,15 @@ def _read_metadata(path: Path) -> dict[str, Any]:
     _nonnegative_int("base_seed", payload["base_seed"])
     for field in ("episode_count", "transition_count"):
         _nonnegative_int(field, payload[field])
-    if payload["schema_version"] != "aiogym.dataset.v2":
-        for record in episodes:
-            digest = record.get("sha256")
-            if (
-                not isinstance(digest, str) or len(digest) != 64
-                or any(c not in "0123456789abcdef" for c in digest)
-            ):
-                raise ValueError("dataset episode requires a SHA-256 content digest")
-        if payload.get("content_sha256") != _metadata_digest(payload):
-            raise ValueError("dataset metadata content digest mismatch")
+    for record in episodes:
+        digest = record.get("sha256")
+        if (
+            not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+        ):
+            raise ValueError("dataset episode requires a SHA-256 content digest")
+    if payload.get("content_sha256") != _metadata_digest(payload):
+        raise ValueError("dataset metadata content digest mismatch")
     return payload
 
 

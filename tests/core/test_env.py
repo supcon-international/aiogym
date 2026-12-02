@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
 import aiogym
 from aiogym.core.contracts import Scenario
-from aiogym.core.env import ProcessControlEnv, make_env
+from aiogym.core.env import ProcessControlEnv
+from aiogym import make_env
 from aiogym.core.specs import Benchmark, EpisodeSpec, Reward
 
 
@@ -159,6 +162,21 @@ def test_make_env_uses_scenario_model_and_concrete_environment():
     assert step_info["commanded_action"].tolist() == [0.5]
     assert "episode_spec" not in step_info
     assert "episode_parameters" not in step_info
+
+
+def test_reset_restores_default_state_and_validates_new_episodes():
+    with make_env(make_toy_scenario()) as env:
+        initial, _ = env.reset(seed=0)
+        changed, *_ = env.step([0.5])
+        assert not np.array_equal(changed, initial)
+        repeated, _ = env.reset(seed=0)
+        np.testing.assert_array_equal(repeated, initial)
+
+        supplied = replace(env.default_episode, initial_state=(0.25,))
+        observation, _ = env.reset(options={"episode": supplied})
+        assert observation == pytest.approx([0.25])
+        with pytest.raises(ValueError, match="model state bounds"):
+            env.reset(options={"episode": replace(supplied, initial_state=(11.0,))})
 
 
 def test_benchmark_reset_requires_case_seed_and_rejects_episode_override():
@@ -493,10 +511,36 @@ def test_ordinary_runtime_disturbance_overrides_are_recorded_and_survive_reset()
         env.reset(seed=0)
         assert env.disturbances["feed_flow"] == 70.4
         env.set_disturbances({"feed_flow": 80.0})
+        env.set_disturbances({"feed_temperature": 300.0})
         assert metadata["disturbance_overrides"] == {"feed_flow": 70.4}
-        assert environment_metadata(env)["disturbance_overrides"] == {"feed_flow": 80.0}
+        overrides = {"feed_flow": 80.0, "feed_temperature": 300.0}
+        assert environment_metadata(env)["disturbance_overrides"] == overrides
+        assert {key: env.disturbances[key] for key in overrides} == overrides
+        env.reset(seed=0)
+        assert {key: env.disturbances[key] for key in overrides} == overrides
     finally:
         env.close()
+
+
+@pytest.mark.parametrize("noise", [False, 0.0])
+def test_delay_pairs_unbounded_observations_and_references_without_noise(noise):
+    class UnboundedSensor(ToyModel):
+        def observation_schema(self):
+            return [{"name": "x", "kind": "measurement", "low": -np.inf, "high": np.inf}]
+
+    scenario = replace(make_toy_scenario(), make_model=UnboundedSensor)
+    delay = {"observation_steps": 1, "action_steps": 0}
+    with make_env(scenario) as direct, make_env(scenario, delay=delay, noise=noise) as delayed:
+        episode = replace(direct.default_episode, reference_schedule={1: (3.0,)})
+        previous, info = direct.reset(seed=3, options={"episode": episode})
+        delayed.reset(seed=3, options={"episode": episode})
+        for action in ([1.0], [0.5]):
+            observed, _, _, _, delayed_info = delayed.step(action)
+            np.testing.assert_array_equal(observed, previous)
+            np.testing.assert_array_equal(delayed_info["policy_reference"], info["reference"])
+            previous, _, _, _, info = direct.step(action)
+    with pytest.raises(ValueError, match="finite non-zero bounds"):
+        make_env(scenario, noise=True)
 
 
 @pytest.mark.parametrize("scenario", ("crystallization", "heater"))

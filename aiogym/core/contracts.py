@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
 from .io import jsonable
 from .specs import Benchmark, EpisodeSpec, Reward
+
+if TYPE_CHECKING:
+    from .setpoint import SetpointModel
 
 
 @runtime_checkable
@@ -117,8 +121,6 @@ class ProcessModel(Protocol):
 class Policy(Protocol):
     """Act on observations, current time, and an observation-aligned reference."""
 
-    env: Any | None
-
     def reset(self, seed: int | None = None) -> None: ...
 
     def act(
@@ -130,7 +132,7 @@ class Policy(Protocol):
 
 def validate_policy(policy: Any) -> Policy:
     if not isinstance(policy, Policy):
-        raise TypeError("policy must provide env, reset(), act(), and metadata()")
+        raise TypeError("policy must provide reset(), act(), and metadata()")
     return policy
 
 
@@ -174,6 +176,23 @@ ControllerConfig = Callable[[str, str], Mapping[str, Any]]
 
 
 @dataclass(frozen=True)
+class ControllerPresets:
+    """Scenario controller defaults, optionally restricted to one reward."""
+
+    by_name: Mapping[str, dict]
+    reward: str | None = None
+
+    def __call__(self, controller_id, reward_id):
+        if self.reward is not None and reward_id != self.reward:
+            raise ValueError(f"no controller presets for reward {reward_id!r}")
+        try:
+            config = self.by_name[controller_id]
+        except KeyError as error:
+            raise ValueError(f"no {controller_id!r} controller preset") from error
+        return deepcopy(config)
+
+
+@dataclass(frozen=True)
 class Scenario:
     id: str
     make_model: Callable[[Mapping[str, Any] | None], ProcessModel]
@@ -186,6 +205,8 @@ class Scenario:
     default_reward: str
     controller_config: ControllerConfig | None = None
     interface_version: int = 1
+    make_setpoint_model: type[SetpointModel] | None = None
+    make_environment: Callable[..., Any] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id.strip():
@@ -207,7 +228,9 @@ class Scenario:
             raise TypeError("scenario sample_training_episode must be callable")
         if not callable(self.sample_training_disturbance):
             raise TypeError("scenario sample_training_disturbance must be callable")
-        if not self.benchmarks:
+        if self.make_environment is not None and not callable(self.make_environment):
+            raise TypeError("scenario make_environment must be callable")
+        if not self.benchmarks and self.make_environment is None:
             raise ValueError("scenario must declare at least one benchmark")
         for benchmark_id, benchmark in self.benchmarks.items():
             if benchmark_id != benchmark.id:

@@ -3,20 +3,18 @@
 from __future__ import annotations
 
 import os
-import shutil
-import xml.etree.ElementTree as ET
+import tempfile
 from pathlib import Path
 
 import numpy as np
 
 from aiogym.core.io import write_json
 
-from ._comparison_svg import render_trajectory_svg
+from ._plots import render_trajectory_svg
 
 
 COMPARISON_SCHEMA_VERSION = "aiogym.comparison.v7"
 TRAJECTORY_ARCHIVE_SCHEMA_VERSION = "aiogym.trajectory-archive.v1"
-_COMPARISON_FILES = ("trajectories.npz", "comparison.svg", "comparison.json")
 _TRAJECTORY_FIELDS = (
     "physical_time",
     "true_state",
@@ -32,10 +30,8 @@ _TRAJECTORY_FIELDS = (
 )
 
 def _write_evaluation_report(result, output_directory):
-    pending = output_directory / ".comparison-pending"
-    pending.mkdir()
-    cleanup = True
-    try:
+    with tempfile.TemporaryDirectory(prefix=".comparison-", dir=output_directory.parent) as temporary:
+        pending = Path(temporary)
         archive = _write_trajectory_archive(
             pending / "trajectories.npz",
             result["evaluations"],
@@ -51,46 +47,16 @@ def _write_evaluation_report(result, output_directory):
             },
         }
         svg = render_trajectory_svg(report)
-        ET.fromstring(svg)
         (pending / "comparison.svg").write_text(svg, encoding="utf-8")
         write_json(pending / "comparison.json", report, overwrite=False)
 
-        cleanup = False
-        attempted = []
-        committed = False
-        try:
-            for name in _COMPARISON_FILES:
-                target = output_directory / name
-                if target.exists() or target.is_symlink():
-                    raise FileExistsError(f"refusing to overwrite existing artifact: {target}")
-                attempted.append(name)
-                os.replace(pending / name, target)
-            committed = True
-        finally:
-            if not committed:
-                try:
-                    for name in reversed(attempted):
-                        (output_directory / name).unlink(missing_ok=True)
-                except OSError as error:
-                    raise OSError(
-                        f"evaluation rollback failed; recovery files retained at {pending}"
-                    ) from error
-            cleanup = True
-    finally:
-        if cleanup:
-            shutil.rmtree(pending)
+        os.replace(pending, output_directory)
 
 
 def _prepare_output_directory(output) -> Path:
     directory = Path(output)
     if directory.exists() and not directory.is_dir():
         raise FileExistsError(f"evaluation output is not a directory: {directory}")
-    pending = directory / ".comparison-pending"
-    if pending.exists():
-        raise FileExistsError(
-            f"evaluation write is active or unfinished: {pending}; "
-            "inspect the pending directory before retrying"
-        )
     if directory.exists() and any(directory.iterdir()):
         raise FileExistsError(
             f"refusing to create evaluation in non-empty directory: {directory}"
@@ -112,7 +78,7 @@ def _compact_evaluation(evaluation, trajectory_seed):
         **{
             key: value
             for key, value in evaluation.items()
-            if key not in {"episodes", "trajectory_summary"}
+            if key != "episodes"
         },
         "episodes": episodes,
     }

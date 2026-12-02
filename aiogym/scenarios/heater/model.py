@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from copy import deepcopy
-from numbers import Real
 from types import MappingProxyType
 from typing import Any
 
@@ -13,6 +11,7 @@ import numpy as np
 
 from aiogym.core.information import state_limit_rules
 
+from aiogym.core.model import resolve_parameters
 from aiogym.core.model import PhysicsModelBase
 
 
@@ -182,9 +181,6 @@ class HeaterModel(PhysicsModelBase):
         )
         return defaults
 
-    def action_slew_limits(self):
-        return None
-
     def default_setpoint_vector(self):
         return [3.0, 370.0]
 
@@ -248,7 +244,7 @@ class HeaterModel(PhysicsModelBase):
         }
 
     def _dynamics(self, state, action, disturbances):
-        context = self._resolve_disturbances(disturbances)
+        context = disturbances
         firebox_temperature = float(state[0])
         outlet_temperature = float(state[1])
         flue_oxygen = float(state[2])
@@ -281,7 +277,7 @@ class HeaterModel(PhysicsModelBase):
     def outputs(self, state):
         return [float(state[2]), float(state[1])]
 
-    def _steady_operating_point(self, reference, disturbances=None):
+    def steady_operating_point(self, reference, disturbances=None):
         target = np.asarray(reference, dtype=float).reshape(-1)
         if target.shape != (2,) or not np.isfinite(target).all():
             raise ValueError(
@@ -358,11 +354,11 @@ class HeaterModel(PhysicsModelBase):
         return {"state": state.tolist(), "action": action.tolist()}
 
     def tracking_steady_state_action(self, reference, disturbances=None):
-        operating_point = self._steady_operating_point(reference, disturbances)
+        operating_point = self.steady_operating_point(reference, disturbances)
         return None if operating_point is None else operating_point["action"]
 
     def tracking_steady_state_state(self, reference, disturbances=None):
-        operating_point = self._steady_operating_point(reference, disturbances)
+        operating_point = self.steady_operating_point(reference, disturbances)
         return None if operating_point is None else operating_point["state"]
 
     def measurement(self, state, disturbances=None):
@@ -440,27 +436,7 @@ class HeaterModel(PhysicsModelBase):
 
 
 def _resolved_parameters(defaults, overrides):
-    if overrides is None:
-        supplied = {}
-    elif not isinstance(overrides, Mapping):
-        raise TypeError("parameters must be a mapping or None")
-    else:
-        supplied = dict(overrides)
-    if any(not isinstance(name, str) for name in supplied):
-        raise TypeError("parameter keys must be strings")
-    unknown = sorted(set(supplied) - set(defaults))
-    if unknown:
-        raise ValueError(
-            f"unknown heater parameters: {unknown}; available: {sorted(defaults)}"
-        )
-    resolved = deepcopy(defaults)
-    for name, value in supplied.items():
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f"heater parameter {name!r} must be numeric")
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError(f"heater parameter {name!r} must be finite")
-        resolved[name] = number
+    resolved = resolve_parameters(defaults, overrides, scenario="heater")
     for name in (
         "maximum_fuel_flow",
         "fuel_lower_heating_value",

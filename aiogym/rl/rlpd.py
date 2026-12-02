@@ -15,7 +15,7 @@ from __future__ import annotations
 import copy
 import math
 import platform
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -26,7 +26,7 @@ import numpy as np
 from aiogym import __version__
 from aiogym.core.io import jsonable
 
-from .algorithms import TrainingStep, TrainingStepCallback
+from .algorithms import TrainingStep, TrainingStepCallback, training_case_seed
 
 
 RLPD_CHECKPOINT_SCHEMA_VERSION = "aiogym.rlpd.v2"
@@ -62,10 +62,8 @@ class RLPDAlgorithmBackend:
     def effective_kwargs(
         self,
         *,
-        steps: int,
         values: Mapping[str, Any],
     ) -> Mapping[str, Any]:
-        del steps
         requested = dict(values)
         unknown = sorted(set(requested) - set(_DEFAULTS))
         if unknown:
@@ -140,12 +138,13 @@ class RLPDAlgorithmBackend:
         steps: int,
         dataset,
         on_step: TrainingStepCallback,
+        on_update: Callable[[int], None] | None = None,
     ) -> int:
         if dataset is None:
             raise ValueError("RLPD requires a training Dataset")
         model.load_offline_dataset(dataset)
         initial_steps = model.environment_steps
-        observation, _ = model.env.reset(seed=model.seed + initial_steps)
+        observation, _ = model.env.reset(seed=training_case_seed(model.seed + initial_steps))
         episode = 0
         for step in range(1, steps + 1):
             total_step = initial_steps + step
@@ -174,10 +173,12 @@ class RLPDAlgorithmBackend:
                     truncated=bool(truncated),
                 )
             )
+            if on_update is not None:
+                on_update(step)
             if terminated or truncated:
                 episode += 1
                 observation, _ = model.env.reset(
-                    seed=model.seed + initial_steps + episode
+                    seed=training_case_seed(model.seed + initial_steps + episode)
                 )
             else:
                 observation = next_observation
@@ -227,9 +228,7 @@ class RLPDAlgorithmBackend:
         }
         if set(state) != expected:
             raise ValueError("RLPD payload fields are invalid")
-        config = dict(
-            self.effective_kwargs(steps=1, values=state["config"])
-        )
+        config = dict(self.effective_kwargs(values=state["config"]))
         model = _RLPDModel(
             env=env,
             seed=_nonnegative_integer("checkpoint seed", state["seed"]),
@@ -257,7 +256,6 @@ class RLPDCheckpointPolicy:
     """Expose deterministic RLPD inference through the Policy contract."""
 
     def __init__(self, model, *, checkpoint: str | Path):
-        self.env = model.env
         self.model = model
         self.checkpoint = str(checkpoint)
 

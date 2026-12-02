@@ -20,8 +20,6 @@ class FunctionPolicy:
     and collection before resetting or stepping the environment.
     """
 
-    env = None
-
     def __init__(self, act, *, reset=None, metadata=None):
         if not callable(act):
             raise TypeError("act must be callable")
@@ -50,7 +48,6 @@ class FunctionPolicy:
 
 class HoldPolicy:
     def __init__(self, env, action=None):
-        self.env = env
         source = env.model.default_action() if action is None else action
         self.action = np.asarray(source, dtype=np.float32)
         if self.action.shape != env.action_space.shape or not env.action_space.contains(

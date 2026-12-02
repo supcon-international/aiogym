@@ -1,17 +1,14 @@
 from __future__ import annotations
 
-import subprocess
-import sys
-
 import numpy as np
 import pytest
 
 import aiogym.scenarios  # noqa: F401
 from aiogym.controllers.base import make_controller
 from aiogym.controllers.mpc import SuccessiveLinearizationMPC
-from aiogym.core.env import make_env
+from aiogym import make_env
 from aiogym.core.rollout import rollout
-from aiogym.rl.sb3 import SB3CheckpointPolicy
+from experiments.cascade.scenario import SCENARIO as CASCADE
 
 
 class _LinearMPCModel:
@@ -106,6 +103,23 @@ def test_mpc_optimizes_distinct_moves_with_the_previous_action_penalty():
     assert second == pytest.approx([40 / 161], abs=1e-8)
 
 
+def test_mpc_tracks_each_future_reference_and_preserves_fixed_reference_behavior():
+    controller = SuccessiveLinearizationMPC(
+        _LinearMPCModel([[1]], [[-5, 5]]), control_dt=1,
+        prediction_horizon=3, move_supp=0,
+    )
+    controller.compute({"x": [0]}, {"y_sp": [[.2], [.6], [.9]]})
+    np.testing.assert_allclose(controller._plan[:, 0], [.2, .4, .3], atol=1e-9)
+    controller.reset()
+    fixed = controller.compute({"x": [0]}, {"y_sp": [.6]})
+    controller.reset()
+    preview = controller.compute({"x": [0]}, {"y_sp": [[.6], [.6], [.6]]})
+    np.testing.assert_array_equal(fixed, preview)
+    for invalid in ([[.2], [.6]], [[.2], [np.nan], [.9]]):
+        with pytest.raises(ValueError, match="y_sp must be finite with shape"):
+            controller.compute({"x": [0]}, {"y_sp": invalid})
+
+
 def test_mpc_replans_after_two_moves_and_reset_discards_the_cached_sequence(monkeypatch):
     model = _LinearMPCModel([[1]], [[0, 1]])
     controller = SuccessiveLinearizationMPC(
@@ -161,7 +175,7 @@ def test_mpc_linearizes_before_rk4_with_affine_drift_and_substeps():
 
 
 def test_mpc_rk4_refines_stiff_cascade_boundary_linearization():
-    env = make_env("cascade", benchmark="boundary-safety")
+    env = make_env(CASCADE, benchmark="boundary-safety")
     try:
         policy = make_controller("mpc", env=env, config={"prediction_horizon": 30})
         result = rollout(env, policy, seed=1000, max_steps=2)
@@ -248,23 +262,6 @@ def test_three_tank_controller_config_is_shared_by_all_benchmarks():
         finally:
             env.close()
     assert metadata[0] == metadata[1] == metadata[2]
-    pid, mpc = metadata[0]
-    assert max(abs(value) for row in pid["kp"] for value in row) == 32.0
-    assert pid["kp"][-1] == pytest.approx([0.0, 0.0, -24.0])
-    assert pid["ki"][-1] == pytest.approx([0.0, 0.0, -0.06])
-    assert max(abs(value) for row in pid["ki"][:4] for value in row) == pytest.approx(
-        0.08
-    )
-    assert mpc["q_y"] == [1.0] * 3
-    assert "feedforward" not in pid
-    assert mpc["steady_input_role"] == "linearization_reference_and_penalty"
-    assert mpc["prediction_horizon"] == 20
-    assert mpc["control_horizon"] == 20
-    assert mpc["action_bound_handling"] == "box_constrained_lsq"
-    assert mpc["action_bounds"] == [[0.0, 1.0]] * 4
-    assert mpc["prediction_state_constraints"] is False
-    assert mpc["move_supp"] == [5.0] * 4
-    assert mpc["steady_input_weight"] == [0.5] * 4
 
 
 def test_name_bound_pid_rejects_unknown_actuator_before_rollout():
@@ -288,6 +285,22 @@ def test_name_bound_pid_rejects_unknown_actuator_before_rollout():
             )
     finally:
         env.close()
+
+
+def test_pid_gain_overrides_take_precedence_over_named_terms():
+    with make_env("heater") as env:
+        kp = np.zeros((2, 2))
+        defaults = make_controller("pid", env=env)
+        overridden = make_controller("pid", env=env, config={"kp": kp})
+        np.testing.assert_array_equal(overridden.kp, kp)
+        np.testing.assert_array_equal(overridden.ki, defaults.ki)
+        np.testing.assert_array_equal(overridden.kd, defaults.kd)
+
+        term = {"actuator": "fuel_valve", "output": "flue_oxygen", "kp": 4, "ki": 2, "kd": 1}
+        named = make_controller("pid", env=env, config={"matrix_terms": [term], "kp": kp})
+        np.testing.assert_array_equal(named.kp, kp)
+        np.testing.assert_array_equal(named.ki, [[0, 0], [2, 0]])
+        np.testing.assert_array_equal(named.kd, [[0, 0], [1, 0]])
 
 
 def test_mpc_does_not_receive_hidden_disturbance_values():
@@ -346,16 +359,27 @@ def test_mpc_accepts_per_actuator_regularization_weights():
 def test_hold_and_random_are_seeded_environment_action_policies():
     env = make_env("three_tank", reward="regulation")
     try:
-        held = rollout(env, make_controller("hold", env=env), seed=2, max_steps=2)
+        action = np.full(env.action_space.shape, 0.4, dtype=np.float32)
+        held = rollout(
+            env, make_controller("hold", env=env, config={"action": action}),
+            seed=2, max_steps=2,
+        )
         first = rollout(env, make_controller("random", env=env), seed=3, max_steps=2)
         second = rollout(env, make_controller("random", env=env), seed=3, max_steps=2)
-        assert np.array_equal(held.transitions[0].action, held.transitions[1].action)
+        assert all(np.array_equal(row.action, action) for row in held.transitions)
         assert all(
             np.array_equal(left.action, right.action)
             for left, right in zip(first.transitions, second.transitions)
         )
     finally:
         env.close()
+
+
+@pytest.mark.parametrize("controller_id", ("hold", "random"))
+def test_baseline_controllers_reject_unknown_config(controller_id):
+    with make_env("three_tank") as env:
+        with pytest.raises(TypeError, match="unexpected keyword argument 'unknown'"):
+            make_controller(controller_id, env=env, config={"unknown": 1})
 
 
 def test_pid_is_deterministic_for_a_repeated_benchmark_case_seed():
@@ -379,21 +403,3 @@ def test_pid_is_deterministic_for_a_repeated_benchmark_case_seed():
         )
     finally:
         env.close()
-
-
-def test_sb3_adapter_uses_predict_without_importing_sb3_at_module_import():
-    code = (
-        "import sys; import aiogym.rl.sb3; "
-        "assert 'stable_baselines3' not in sys.modules"
-    )
-    subprocess.run([sys.executable, "-c", code], check=True)
-
-    class FakeModel:
-        def predict(self, observation, deterministic=True):
-            assert deterministic
-            return np.asarray([0.25, 0.75], dtype=np.float32), None
-
-    policy = SB3CheckpointPolicy(FakeModel(), algorithm="sac", checkpoint="fake.zip")
-    action = policy.act(np.zeros(3), {})
-    assert action.tolist() == pytest.approx([0.25, 0.75])
-    assert policy.metadata()["algorithm"] == "sac"

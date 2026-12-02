@@ -7,7 +7,7 @@ import pytest
 
 import aiogym
 from aiogym.scenarios.crystallization.model import CrystallizationModel
-from aiogym.scenarios.crystallization.metrics import batch_quality_metrics
+from aiogym.scenarios.crystallization import batch_quality_metrics
 from aiogym.core.rollout import rollout
 
 

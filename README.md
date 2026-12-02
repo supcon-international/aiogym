@@ -19,14 +19,12 @@ For a specific task, jump directly to its section:
 | Task                                                   | Read                                                                                                                                 |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
 | Train your own algorithm or evaluate an external model | [External algorithms](docs/external-algorithms.md)                                                                                   |
+| Evaluate shared control, held-out scenes, or online adaptation | [Platform protocols and three runnable examples](examples/protocols/README.md) |
 | Train, validate, or continue a policy                  | [Training](docs/user-guide.md#3-train-and-compare), [continuation](docs/user-guide.md#continue-training)                             |
 | Compare policies and interpret results                 | [Comparison](docs/user-guide.md#evaluate-a-saved-model), [metrics and figures](docs/user-guide.md#4-read-the-results)                |
 | Inspect an environment or configure a controller       | [Environment information](docs/user-guide.md#inspect-and-configure-an-environment), [MPC settings](docs/user-guide.md#configure-mpc) |
 | Collect demonstrations                                 | [Dataset](docs/user-guide.md#collect-and-use-a-dataset)                                                                              |
-| Run terminal commands or schedule training jobs        | [CLI guide](docs/cli.md)                                                                                                             |
 | Combine offline data with online RL                    | [RLPD training](docs/rlpd.md)                                                                                                        |
-
-The CLI runs the same workflows and adds terminal job management; choose it when you prefer commands to Python scripts.
 
 ## Included scenarios
 
@@ -34,7 +32,6 @@ Once you know the workflow, choose a process below. Each guide supplies the phys
 
 | Scenario id                                            | Process                                                                            |
 | ------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| [`cascade`](docs/scenarios/cascade.md)                 | Heated three-tank cascade with configurable heaters and a dynamic closed reservoir |
 | [`crystallization`](docs/scenarios/crystallization.md) | Batch crystallization with endpoint quality targets                                |
 | [`cstr`](docs/scenarios/cstr.md)                       | Two-input, two-output stirred-tank reactor                                         |
 | [`extraction`](docs/scenarios/extraction.md)           | Five-stage counter-current extraction                                              |
@@ -43,9 +40,17 @@ Once you know the workflow, choose a process below. Each guide supplies the phys
 | [`quadruple`](docs/scenarios/quadruple.md)             | Quadruple-tank laboratory process                                                  |
 | [`three_tank`](docs/scenarios/three_tank.md)           | Hydraulic three-tank cascade                                                       |
 
+The [experimental Cascade](docs/experimental/cascade.md) provides the heated
+three-tank simulation for laboratory-platform development. Create it with
+`make_env("experimental/cascade")` for direct actuator control, or pass
+`control="setpoint"` for setpoint control. Use the experimental name in `list_*()`
+queries; `list_scenarios()` lists only the built-in scenarios.
+
 ## Results and support
 
-Your runs generate results locally under the output paths you choose. The [published benchmark snapshot](benchmark-results/README.md) provides existing figures and downloadable artifacts with their recorded provenance. It is a historical snapshot, not a reproduction of the current checkout.
+Your runs generate results locally under the output paths you choose. The
+[published benchmark snapshot](benchmark-results/README.md) contains historical comparisons;
+it is not a reproduction of the current checkout.
 
 For your own study, follow the [evaluation guidance](docs/user-guide.md#metrics-and-ranking). Short training examples establish that the workflow runs; meaningful RL comparisons also require planned training budgets and independent training seeds.
 

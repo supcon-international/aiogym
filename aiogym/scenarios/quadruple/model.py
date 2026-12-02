@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from copy import deepcopy
 from types import MappingProxyType
 from typing import Any
@@ -11,12 +11,47 @@ from typing import Any
 import numpy as np
 
 from aiogym.core.information import state_limit_rules
+from aiogym.core.model import PhysicsModelBase, resolve_parameters
 
-from .physics import _QuadruplePhysicsKernel
 
+class QuadrupleModel(PhysicsModelBase):
+    """Johansson quadruple-tank model with validated parameter overrides.
 
-class QuadrupleModel(_QuadruplePhysicsKernel):
-    """Johansson quadruple-tank model with validated parameter overrides."""
+    Internal units are cm, cm², cm³/s, V and s. Normalized actions in [0, 1]
+    map to physical pump voltage through max_voltage.
+    """
+
+    scenario = "quadruple"
+    n = 4
+    dt_micro = 0.1
+    state_names = ("h1", "h2", "h3", "h4")
+    state_units = {name: "cm" for name in state_names}
+    state_bounds = {name: (0.0, 20.0) for name in state_names}
+    action_names = ("pump_1_voltage", "pump_2_voltage")
+    action_units = {name: "normalized_voltage" for name in action_names}
+    action_bounds = {name: (0.0, 1.0) for name in action_names}
+    action_kinds = {name: "pump" for name in action_names}
+    output_names = ("lower_tank_1_level", "lower_tank_2_level")
+    output_units = {name: "cm" for name in output_names}
+    output_bounds = {name: (0.0, 20.0) for name in output_names}
+    input_disturbances = (
+        {
+            "name": "pump_flow_factor",
+            "event": "pump_capacity_shift",
+            "unit": "fraction",
+            "bounds": (0.7, 1.3),
+            "default": 1.0,
+            "description": "common multiplicative pump-flow change",
+        },
+        {
+            "name": "outlet_area_factor",
+            "event": "outlet_restriction_shift",
+            "unit": "fraction",
+            "bounds": (0.7, 1.3),
+            "default": 1.0,
+            "description": "common multiplicative outlet-area change",
+        },
+    )
 
     parameter_units = MappingProxyType(
         {
@@ -69,7 +104,16 @@ class QuadrupleModel(_QuadruplePhysicsKernel):
         return state_limit_rules({name: (0.0, self.p["max_level"]) for name in self.state_names}, self.state_units)
 
     def __init__(self, parameters: Mapping[str, Any] | None = None):
-        super().__init__()
+        self.p = {
+            "tank_area": [28.0, 32.0, 28.0, 32.0],
+            "outlet_area": [0.071, 0.057, 0.071, 0.057],
+            "pump_gain": [3.33, 3.35],
+            "gamma": [0.70, 0.60],
+            "gravity": 981.0,
+            "max_voltage": 10.0,
+            "max_level": 20.0,
+            "nominal_voltage": [3.0, 3.0],
+        }
         self._parameter_defaults = deepcopy(self.p)
         self.p = _resolved_parameters(self.p, parameters)
         self._resolved_parameters = MappingProxyType(
@@ -88,12 +132,6 @@ class QuadrupleModel(_QuadruplePhysicsKernel):
             return deepcopy(self.p[str(name)])
         except KeyError as error:
             raise KeyError(f"unknown quadruple parameter {name!r}") from error
-
-    def default_disturbances(self):
-        return dict(super().default_disturbances())
-
-    def action_slew_limits(self):
-        return None
 
     def observation_schema(self):
         state = self.state_schema()
@@ -158,23 +196,38 @@ class QuadrupleModel(_QuadruplePhysicsKernel):
             **context,
         }
 
-    def measurement_from_observation(self, observation, disturbances=None):
-        values = np.asarray(observation, dtype=float).reshape(-1)
-        expected = len(self.observation_schema())
-        if values.shape != (expected,) or not np.isfinite(values).all():
-            raise ValueError(
-                "quadruple policy observation must match observation_schema"
-            )
-        state_rows = self.state_schema()
-        state_dim = len(state_rows)
-        low = np.asarray([row["low"] for row in state_rows], dtype=float)
-        high = np.asarray([row["high"] for row in state_rows], dtype=float)
-        state = low + values[:state_dim] * (high - low)
-        return self.measurement(state, disturbances)
-
     def tracking_steady_state_action(self, reference, disturbances=None):
-        del disturbances
-        return super().tracking_steady_state_action(reference)
+        """Return the nominal steady input associated with lower-tank targets.
+
+        The inverse uses the two steady lower-tank flow balances.  It is
+        especially useful in the nonminimum-phase configuration, where a short
+        prediction horizon otherwise rewards the inverse response and can pick
+        the wrong pump allocation before the eventual benefit is visible.
+        Returns ``None`` when the steady-state map is singular and no unique
+        target-specific input exists.
+        """
+
+        target = [max(float(value), 0.0) for value in reference]
+        if len(target) != 2:
+            raise ValueError(f"quadruple y_sp must contain 2 values, got {len(target)}")
+        a = self.p["outlet_area"]
+        k1, k2 = (float(value) for value in self.p["pump_gain"])
+        gamma1, gamma2 = (float(value) for value in self.p["gamma"])
+        g = float(self.p["gravity"])
+        required = [float(a[i]) * math.sqrt(2.0 * g * target[i]) for i in range(2)]
+        matrix = (
+            (gamma1 * k1, (1.0 - gamma2) * k2),
+            ((1.0 - gamma1) * k1, gamma2 * k2),
+        )
+        determinant = matrix[0][0] * matrix[1][1] - matrix[0][1] * matrix[1][0]
+        if abs(determinant) < 1e-12:
+            # At the zero boundary the lower-tank steady-state map is singular,
+            # so there is no unique target-specific steady action to score.
+            return None
+        v1 = (required[0] * matrix[1][1] - matrix[0][1] * required[1]) / determinant
+        v2 = (matrix[0][0] * required[1] - required[0] * matrix[1][0]) / determinant
+        vmax = float(self.p["max_voltage"])
+        return [max(0.0, min(1.0, v1 / vmax)), max(0.0, min(1.0, v2 / vmax))]
 
     def tracking_steady_state_state(self, reference, disturbances=None):
         action = self.tracking_steady_state_action(reference, disturbances)
@@ -237,35 +290,88 @@ class QuadrupleModel(_QuadruplePhysicsKernel):
         info["energy_kw"] = self.action_energy_kw(applied, state, context)
         return info
 
+    @property
+    def height_max(self):
+        return [float(self.p["max_level"])] * 4
+
+    @property
+    def phase_configuration(self):
+        total = float(sum(self.p["gamma"]))
+        if total > 1.0:
+            return "minimum-phase"
+        if total < 1.0:
+            return "nonminimum-phase"
+        return "zero-at-origin"
+
+    def default_action(self):
+        maximum = float(self.p["max_voltage"])
+        return [float(value) / maximum for value in self.p["nominal_voltage"]]
+
+    def equilibrium_state(self, voltage=None):
+        """Return the exact nonlinear equilibrium for a physical voltage pair."""
+
+        a = self.p["outlet_area"]
+        k = self.p["pump_gain"]
+        gamma = self.p["gamma"]
+        g = float(self.p["gravity"])
+        values = self.p["nominal_voltage"] if voltage is None else voltage
+        v1, v2 = (float(value) for value in values)
+        q3 = (1.0 - gamma[1]) * k[1] * v2
+        q4 = (1.0 - gamma[0]) * k[0] * v1
+        h3 = (q3 / a[2]) ** 2 / (2.0 * g)
+        h4 = (q4 / a[3]) ** 2 / (2.0 * g)
+        q1 = gamma[0] * k[0] * v1 + q3
+        q2 = gamma[1] * k[1] * v2 + q4
+        h1 = (q1 / a[0]) ** 2 / (2.0 * g)
+        h2 = (q2 / a[1]) ** 2 / (2.0 * g)
+        return [h1, h2, h3, h4]
+
+    def initial_state(self):
+        return self.equilibrium_state()
+
+    def default_setpoint_vector(self):
+        return list(self.outputs(self.initial_state()))
+
+    def _dynamics(self, x, u, env):
+        A = self.p["tank_area"]
+        a = self.p["outlet_area"]
+        k = self.p["pump_gain"]
+        gamma = self.p["gamma"]
+        g = self.p["gravity"]
+        vmax = self.p["max_voltage"]
+        pump_factor = env["pump_flow_factor"]
+        outlet_factor = env["outlet_area_factor"]
+        voltage = [u[i] * vmax for i in range(2)]
+        outlet = [
+            outlet_factor * a[i] * math.sqrt(2.0 * g * max(x[i], 0.0)) for i in range(4)
+        ]
+        pump = [pump_factor * k[i] * voltage[i] for i in range(2)]
+        return [
+            (-outlet[0] + outlet[2] + gamma[0] * pump[0]) / A[0],
+            (-outlet[1] + outlet[3] + gamma[1] * pump[1]) / A[1],
+            (-outlet[2] + (1.0 - gamma[1]) * pump[1]) / A[2],
+            (-outlet[3] + (1.0 - gamma[0]) * pump[0]) / A[3],
+        ]
+
+    def display_outputs(self, x):
+        return {"levels": [max(float(x[i]), 0.0) for i in range(4)], "temps": []}
+
+    def outputs(self, x):
+        return [max(float(x[0]), 0.0), max(float(x[1]), 0.0)]
+
+    def clamp_state(self, x):
+        return [max(float(value), 0.0) for value in x]
+
+    def process_info(self, x, levels, temps, env):
+        return {
+            "quadruple_phase_configuration": self.phase_configuration,
+            "pump_flow_factor": env["pump_flow_factor"],
+            "outlet_area_factor": env["outlet_area_factor"],
+        }
+
 
 def _resolved_parameters(defaults, overrides):
-    if overrides is None:
-        supplied = {}
-    elif not isinstance(overrides, Mapping):
-        raise TypeError("parameters must be a mapping or None")
-    else:
-        supplied = dict(overrides)
-    if any(not isinstance(name, str) for name in supplied):
-        raise TypeError("parameter keys must be strings")
-    unknown = sorted(set(supplied) - set(defaults))
-    if unknown:
-        raise ValueError(
-            f"unknown quadruple parameters: {unknown}; available: {sorted(defaults)}"
-        )
-    resolved = deepcopy(defaults)
-    for name, value in supplied.items():
-        default = defaults[name]
-        if isinstance(default, list):
-            if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-                raise TypeError(f"quadruple parameter {name!r} must be a sequence")
-            values = [_finite_number(name, item) for item in value]
-            if len(values) != len(default):
-                raise ValueError(
-                    f"quadruple parameter {name!r} must contain {len(default)} values"
-                )
-            resolved[name] = values
-        else:
-            resolved[name] = _finite_number(name, value)
+    resolved = resolve_parameters(defaults, overrides, scenario="quadruple")
     for name in ("tank_area", "outlet_area", "pump_gain"):
         if any(value <= 0.0 for value in resolved[name]):
             raise ValueError(f"quadruple parameter {name!r} must be positive")
@@ -280,15 +386,6 @@ def _resolved_parameters(defaults, overrides):
     ):
         raise ValueError("quadruple nominal_voltage must stay within max_voltage")
     return resolved
-
-
-def _finite_number(name, value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"quadruple parameter {name!r} must be numeric")
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"quadruple parameter {name!r} must be finite")
-    return number
 
 
 __all__ = ["QuadrupleModel"]

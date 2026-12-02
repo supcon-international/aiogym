@@ -13,11 +13,7 @@ def controller_inputs(env, observation, context):
     if "reference" not in context:
         raise ValueError("policy context must contain reference")
     reference = context["reference"]
-    return (
-        measurement,
-        {"y_sp": list(reference)},
-        float(env.control_dt),
-    )
+    return measurement, {"y_sp": list(reference)}
 
 
 __all__ = ["controller_inputs"]

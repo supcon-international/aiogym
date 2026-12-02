@@ -32,8 +32,6 @@ def resolve_noise_option(value: Any) -> dict[str, float] | None:
         return None
     if value is True:
         return dict(_NOISE_DEFAULTS)
-    if isinstance(value, bool):
-        raise TypeError("noise must be a boolean, number, or mapping")
     if isinstance(value, (int, float)):
         resolved = {"std": float(value), "bias_std": 0.0}
     elif isinstance(value, Mapping):
@@ -140,6 +138,10 @@ def _sample_integer(rng: np.random.Generator, bounds: tuple[int, int]) -> int:
 class _InterfacePreservingWrapper(EnvironmentInformation, gym.Wrapper):
     def policy_interface(self):
         return environment_interface(self.env)
+
+    def set_parameters(self, parameters):
+        """Update the wrapped environment; channel state is rebuilt on reset."""
+        self.env.set_parameters(parameters)
 
 
 class EpisodeSamplingWrapper(_InterfacePreservingWrapper):
@@ -304,7 +306,10 @@ class ActionChannelWrapper(_InterfacePreservingWrapper):
     def _variation(self) -> dict[str, Any]:
         return {
             "action_delay_steps": self._action_delay,
-            "fault": None if self._fault is None else dict(self._fault),
+            "fault": (
+                self.unwrapped.runtime_variation.get("fault")
+                if self._fault is None else dict(self._fault)
+            ),
         }
 
 
@@ -320,57 +325,42 @@ class ObservationChannelWrapper(_InterfacePreservingWrapper):
     ) -> None:
         super().__init__(env)
         self._delay_config = delay
-        self._noise_config = noise
+        self._noise_config = noise if noise and any(noise.values()) else None
         self._delay_rng = np.random.default_rng()
-        self._noise_rng = np.random.default_rng()
         self._queue: deque[tuple[np.ndarray, np.ndarray]] = deque()
         self._observation_delay = 0
         self._bias = np.zeros(self.observation_space.shape, dtype=np.float32)
+        if self._noise_config is None:
+            return
+
+        self._noise_rng = np.random.default_rng()
         observation_schema = tuple(self.unwrapped.model.observation_schema())
         if len(observation_schema) != self.observation_space.shape[0]:
             raise ValueError("observation schema must match observation space")
-        if noise is None:
-            self._noise_mask = np.ones(self.observation_space.shape, dtype=np.float32)
-        else:
-            missing_kind = [
-                index for index, row in enumerate(observation_schema) if "kind" not in row
-            ]
-            if missing_kind:
-                raise ValueError(
-                    "observation noise requires kind metadata for schema rows "
-                    f"{missing_kind}"
-                )
-            kinds = [row["kind"] for row in observation_schema]
-            if any(
-                not isinstance(kind, str)
-                or kind not in {"measurement", "reference", "action", "derived", "time"}
-                for kind in kinds
-            ):
-                raise ValueError(
-                    "observation schema kind must be measurement, reference, action, "
-                    "derived, or time"
-                )
-            self._noise_mask = np.asarray(
-                [kind in {"measurement", "action"} for kind in kinds],
-                dtype=np.float32,
+        missing_kind = [i for i, row in enumerate(observation_schema) if "kind" not in row]
+        if missing_kind:
+            raise ValueError(f"observation noise requires kind metadata for schema rows {missing_kind}")
+        kinds = [row["kind"] for row in observation_schema]
+        if any(
+            not isinstance(kind, str)
+            or kind not in {"measurement", "reference", "action", "derived", "time", "controller"}
+            for kind in kinds
+        ):
+            raise ValueError(
+                "observation schema kind must be measurement, reference, action, "
+                "derived, time, or controller"
             )
-        self._recompute_derived = (
-            noise is not None
-            and any(noise.values())
-            and any(row.get("kind") == "derived" for row in observation_schema)
-        )
-        scale = np.asarray(
-            self.observation_space.high - self.observation_space.low,
-            dtype=np.float32,
-        )
-        if not np.isfinite(scale).all() or np.any(scale <= 0):
-            raise ValueError("observation variation requires finite non-zero bounds")
-        self._scale = scale
+        perturbed = np.array([kind in {"measurement", "action"} for kind in kinds], dtype=bool)
+        self._noise_scale = np.zeros(self.observation_space.shape, dtype=np.float32)
+        span = self.observation_space.high[perturbed] - self.observation_space.low[perturbed]
+        if not np.isfinite(span).all() or np.any(span <= 0):
+            raise ValueError("observation noise requires finite non-zero bounds on perturbed channels")
+        self._noise_scale[perturbed] = span
+        self._recompute_derived = "derived" in kinds
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         observation, info = self.env.reset(seed=seed, options=options)
         self._delay_rng = _reset_rng(seed, 301, self._delay_rng)
-        self._noise_rng = _reset_rng(seed, 302, self._noise_rng)
         self._observation_delay = (
             0
             if self._delay_config is None
@@ -386,13 +376,10 @@ class ObservationChannelWrapper(_InterfacePreservingWrapper):
             (initial.copy(), reference.copy())
             for _ in range(self._observation_delay)
         )
-        bias_std = 0.0 if self._noise_config is None else self._noise_config["bias_std"]
-        self._bias = np.asarray(
-            self._noise_rng.normal(0.0, bias_std, size=initial.shape)
-            * self._scale
-            * self._noise_mask,
-            dtype=np.float32,
-        )
+        if self._noise_config is not None:
+            self._noise_rng = _reset_rng(seed, 302, self._noise_rng)
+            bias = self._noise_rng.normal(0.0, self._noise_config["bias_std"], size=initial.shape)
+            self._bias = (bias * self._noise_scale).astype(np.float32)
         self.unwrapped.runtime_variation.update(
             {
                 "observation_delay_steps": self._observation_delay,
@@ -417,13 +404,10 @@ class ObservationChannelWrapper(_InterfacePreservingWrapper):
         return self._apply(delayed), reward, terminated, truncated, updated
 
     def _apply(self, observation: np.ndarray) -> np.ndarray:
-        std = 0.0 if self._noise_config is None else self._noise_config["std"]
-        white = (
-            self._noise_rng.normal(0.0, std, size=observation.shape)
-            * self._scale
-            * self._noise_mask
-        )
-        varied = observation + self._bias + white
+        if self._noise_config is None:
+            return observation
+        white = self._noise_rng.normal(0.0, self._noise_config["std"], size=observation.shape)
+        varied = observation + self._bias + white * self._noise_scale
         varied = np.clip(
             varied, self.observation_space.low, self.observation_space.high
         ).astype(np.float32)

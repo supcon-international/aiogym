@@ -90,8 +90,6 @@ def test_collect_accepts_builtin_and_policy_object(tmp_path):
             assert result["transitions"] == 2
 
         class Policy:
-            env = None
-
             def reset(self, seed=None):
                 self.seed = seed
 
@@ -172,7 +170,7 @@ def small_dataset(tmp_path):
 
 
 @pytest.mark.parametrize("version", ["aiogym.dataset.v2", "aiogym.dataset.v3", "aiogym.dataset.v4"])
-def test_training_dataset_interface_requirement_and_legacy_warning(small_dataset, version):
+def test_training_dataset_rejects_missing_interface_and_old_schema(small_dataset, version):
     from aiogym.rl.datasets import load_training_dataset
     from aiogym.workflows.dataset import _metadata_digest
 
@@ -188,9 +186,8 @@ def test_training_dataset_interface_requirement_and_legacy_warning(small_dataset
             with pytest.raises(ValueError, match="missing compatibility fields.*policy_interface"):
                 load_training_dataset(small_dataset, env=env)
         else:
-            with pytest.warns(UserWarning, match="only legacy compatibility checks"):
-                reader = load_training_dataset(small_dataset, env=env)
-            assert reader.transition_count == 2
+            with pytest.raises(ValueError, match="unsupported dataset schema"):
+                load_training_dataset(small_dataset, env=env)
     finally:
         env.close()
 
@@ -201,14 +198,7 @@ def test_training_dataset_interface_requirement_and_legacy_warning(small_dataset
     ("terminated", np.zeros(2, dtype=int), "boolean"),
     ("truncated", np.asarray([True, False]), "after termination or truncation"),
 ])
-def test_legacy_reader_enforces_numeric_shapes_and_done_flags(small_dataset, field, value, message):
-    metadata_path = small_dataset / "metadata.json"
-    metadata = json.loads(metadata_path.read_text())
-    metadata["schema_version"] = "aiogym.dataset.v2"
-    metadata.pop("content_sha256")
-    for row in metadata["episodes"]:
-        row.pop("sha256")
-    metadata_path.write_text(json.dumps(metadata))
+def test_reader_enforces_numeric_shapes_and_done_flags(small_dataset, field, value, message):
     path = small_dataset / "episode-000000.npz"
     with np.load(path) as archive:
         arrays = dict(archive)

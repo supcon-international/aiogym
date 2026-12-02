@@ -15,11 +15,9 @@ upper/lower tanks determine the phase configuration.
 | Observation | `[h1, h2, h3, h4, r1, r2, e1, e2]` |
 | Encoding | Levels/references: `0–20 cm → [0, 1]`; errors: `(hi-ri)/20 → [-1, 1]` |
 | Other model units | Area `cm^2`, flow `cm^3/s`, voltage `V`, time `s` |
-| Timing | Control `1 s`; integration substep `0.1 s` |
+| Timing | Control `1 s` |
 
-Derived errors use the same clipped/noisy/delayed measurements and aligned
-references as the policy. All environment modes share the eight-channel interface;
-older six-observation checkpoints/datasets require retraining or recollection.
+Tracking errors use the measurements and references received by the policy.
 
 ## Default task
 
@@ -55,7 +53,7 @@ longer [MPC prediction](../user-guide.md#configure-mpc) without changing the env
 | Option | Sampling |
 |---|---|
 | `randomize=True` | Feasible interior equilibrium → sampled target; each output moves ≥ `3 cm`; 180 steps |
-| `boundary_probability=p` | Fraction `p` uses a pre-run with all levels at `80–92%` of hard maximum |
+| `boundary_probability=p` | Fraction `p` starts with all levels at `80–92%` of the hard maximum |
 | `disturbance=True` | Pump-flow factor `0.78–0.94`; start step `36–72`, duration `36–72`, then restore `1.0` |
 
 Training samples new conditions; fixed benchmarks remain evaluation protocols.
@@ -72,8 +70,7 @@ record_interval = 500
 validation_interval = 5_000
 ```
 
-This uses SAC's native Stable-Baselines3 initialization and exploration. To use
-PPO or DDPG, change `algorithm` in the workflow setup and use separate output
+To use PPO or DDPG, change `algorithm` in the workflow setup and use separate output
 paths. DDPG adds no action noise unless explicitly configured. With PPO's
 default `n_steps=2048`, a 50,000-step request completes 51,200 transitions.
 These example budgets do not establish performance across training seeds.
@@ -84,25 +81,18 @@ These example budgets do not establish performance across training seeds.
 |---|---|---|
 | `tracking` | Feasible equilibrium start → independent lower-tank target | 180 / 180 s |
 | `disturbance-rejection` | Temporary pump-flow loss, then restoration | 500 / 500 s |
-| `boundary-safety` | High legal pump voltages until one tank reaches `82–90%` of maximum | 180 / 180 s |
+| `boundary-safety` | Start with one tank around `82–90%` of the maximum level | 180 / 180 s |
 
 Ranking: **unsafe rate → mean cumulative return**. Standard cases: seeds `0–19`.
 [Shared evaluation rules](../user-guide.md#metrics-and-ranking).
 
-<details>
-<summary>Case sampling and recovery windows</summary>
+### Test conditions
 
 | Setting | Range / rule |
 |---|---|
 | Tracking envelope | Lower-tank initial/target levels `7–16 cm`; each moves ≥ `3 cm` |
-| Equilibrium acceptance | Exact lower-tank targets, all 4 levels `0–20 cm`, actions `0.02–0.95`, zero derivative |
-| Case construction | Resolve both full equilibria once at reset; no precomputed case table or runtime steady-state solve |
 | Disturbance timing / factor | Start `120–220`, duration `150–min(250, 400-start)` steps; pump factor `0.78–0.90` |
 | Recovery allowance | Restore by step 400; 50 recovery steps before final 50-step success window |
-| Boundary construction | Forward pre-run from normal state under high legal pump voltages |
-| Observations | Exact; no measurement noise |
-
-</details>
 
 ## Parameters and phase configuration
 
@@ -120,8 +110,6 @@ import aiogym
 with aiogym.make_env("quadruple", parameters={"gamma": [0.4, 0.4]}) as env:
     print(env.parameters["gamma"])
 ```
-
-The custom run records its parameters without a formal benchmark label.
 
 ## Run this scenario
 

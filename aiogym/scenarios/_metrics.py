@@ -16,7 +16,7 @@ REGULATION_SUCCESS_CRITERION = (
 
 def regulation_control_success(*, safe_completion, settling_time, horizon, control_dt,
                                settling_fraction=DEFAULT_SETTLING_FRACTION):
-    """Apply the regulation criterion, also when importing legacy histories."""
+    """Apply the regulation success criterion."""
     return float(safe_completion and settling_time
                  <= (horizon - math.ceil(horizon * settling_fraction)) * control_dt)
 
@@ -26,14 +26,12 @@ def regulation_episode_metrics(
     episode,
     *,
     output_scale=None,
-    output_indices=None,
     settling_tolerance=None,
 ) -> dict[str, float]:
     trace = episode_trace(
         env,
         episode,
         output_scale=output_scale,
-        output_indices=output_indices,
     )
     metrics = dict(trace["metrics"])
     matrix = np.asarray(trace["errors"], dtype=float)
@@ -88,32 +86,14 @@ def regulation_episode_metrics(
     return metrics
 
 
-def episode_trace(
-    env,
-    episode,
-    *,
-    output_scale=None,
-    output_indices=None,
-) -> dict[str, Any]:
+def episode_trace(env, episode, *, output_scale=None) -> dict[str, Any]:
     transitions = episode.transitions
     if not transitions:
         raise ValueError("episode metrics require at least one transition")
     first_output, _ = _output_reference(transitions[0])
-    selected = None
-    if output_indices is not None:
-        selected = np.asarray(output_indices)
-        if selected.ndim != 1 or selected.size == 0:
-            raise ValueError(
-                "output_indices must be a non-empty one-dimensional sequence"
-            )
-        if selected.dtype.kind not in "iu":
-            raise TypeError("output_indices must contain integers")
-        if len(np.unique(selected)) != len(selected):
-            raise ValueError("output_indices must not contain duplicates")
-        if np.any(selected < 0) or np.any(selected >= len(first_output)):
-            raise ValueError("output_indices contains an index outside the outputs")
     dt = float(env.unwrapped.control_dt)
-    hours_per_step = dt * {"s": 1 / 3600, "h": 1}[getattr(env.unwrapped.model, "time_unit", "s")]
+    hours_per_unit = {"s": 1 / 3600, "h": 1}[getattr(env.unwrapped.model, "time_unit", "s")]
+    previous_time = 0.0
     metrics = {
         "return": float(episode.episode_return),
         "constraint_violations": 0.0,
@@ -123,7 +103,6 @@ def episode_trace(
     }
     errors = []
     scale = _output_scale(env, len(first_output), output_scale=output_scale)
-    selected_scale = scale if selected is None else scale[selected]
     minimum_safety_margin = math.inf
     first_violation_step = None
     for transition in transitions:
@@ -139,12 +118,10 @@ def episode_trace(
         )
         if violated and first_violation_step is None:
             first_violation_step = transition.step_index + 1
-        metrics["energy"] += float(info["energy_kw"]) * hours_per_step
+        metrics["energy"] += float(info["energy_kw"]) * (transition.physical_time - previous_time) * hours_per_unit
+        previous_time = transition.physical_time
         output, reference = _output_reference(transition)
-        normalized_error = (output - reference) / scale
-        if selected is not None:
-            normalized_error = normalized_error[selected]
-        errors.append(normalized_error)
+        errors.append((output - reference) / scale)
     step_count = len(transitions)
     metrics.update(
         {
@@ -158,8 +135,7 @@ def episode_trace(
             ),
             "minimum_safety_margin": float(minimum_safety_margin),
             "time_to_violation": float(
-                (step_count if first_violation_step is None else first_violation_step)
-                * dt
+                transitions[-1 if first_violation_step is None else first_violation_step - 1].physical_time
             ),
         }
     )
@@ -167,7 +143,7 @@ def episode_trace(
         "dt": dt,
         "metrics": metrics,
         "errors": errors,
-        "output_scale": selected_scale,
+        "output_scale": scale,
     }
 
 
@@ -199,7 +175,7 @@ def _normalized_settling_tolerance(settling_tolerance, output_scale):
     tolerance = np.asarray(settling_tolerance, dtype=float).reshape(-1)
     if tolerance.shape != scale.shape:
         raise ValueError(
-            "settling_tolerance must match the selected controlled outputs"
+            "settling_tolerance must match the controlled outputs"
         )
     if not np.all(np.isfinite(tolerance)) or np.any(tolerance <= 0.0):
         raise ValueError("settling_tolerance values must be finite and positive")
@@ -222,3 +198,14 @@ def _recovery_time(absolute_errors, dt, *, start_step, tolerance=0.02):
 
 
 __all__ = ["regulation_episode_metrics"]
+
+
+def regulation_reward(state, action, next_state, context):
+    del state, action
+    model = context["model"]
+    output = np.asarray(model.outputs(next_state), dtype=float)
+    reference = np.asarray(context["reference"], dtype=float)
+    scale = np.asarray(model.output_scales(), dtype=float)
+    rate = float(np.mean(((output - reference) / scale) ** 2))
+    cost = float(context["control_dt"]) * rate
+    return -cost, {"tracking_error": -cost, "slew": 0.0, "effort": 0.0}

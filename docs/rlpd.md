@@ -8,8 +8,8 @@ First [collect a Dataset](user-guide.md#collect-and-use-a-dataset) compatible wi
 
 | Where                            | Change                                                                                                     |
 | -------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Example settings                 | `algorithm = "rlpd"`, `experiment = "rlpd-demo-1"`, `training_steps = 100_000`                             |
-| Before creating the environments | Define `dataset_path = Path("runs/heater/datasets/pid-20/python-demo-1/seed-0")`, or use your Dataset path |
+| Example settings                 | `algorithm = "rlpd"`, `experiment = "rlpd-demo-1"`, `training_steps = 100_000`, `algorithm_settings = {}` |
+| Before creating the environments | Define `dataset_path = Path("runs/_scratch/python-demo-1/heater/datasets/pid-20/seed-0")`, or use your Dataset path |
 | Arguments to `aiogym.train()`    | Add `dataset=dataset_path`                                                                                 |
 
 Run the modified script. The 100,000 steps count new online transitions, not the offline data; this example is not a performance guarantee. Checkpoint loading and comparison need no further changes.

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from aiogym.core.contracts import Scenario
-from aiogym.core.env import make_env
+from aiogym import make_env
 from aiogym.core.rollout import rollout
 from aiogym.core.specs import Benchmark, EpisodeSpec, Reward
 from aiogym.scenarios._metrics import regulation_episode_metrics
@@ -87,8 +87,6 @@ class ScheduleModel:
 
 
 class RecordingPolicy:
-    env = None
-
     def __init__(self):
         self.calls = []
 
@@ -301,7 +299,7 @@ def test_evaluation_metrics_use_the_same_transition_reference_as_reward(
         )["evaluations"]["policy"]
     finally:
         env.close()
-    assert result["schema_version"] == "aiogym.evaluation.v5"
+    assert result["schema_version"] == "aiogym.evaluation.v6"
     assert result["episodes"][0]["metrics"]["tracking_iae"] == pytest.approx(8.8)
 
 

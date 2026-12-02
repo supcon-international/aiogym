@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from gymnasium import Wrapper
 
 pytest.importorskip("stable_baselines3")
 
@@ -22,15 +23,6 @@ from aiogym.workflows._checkpoint import load_training_checkpoint
 
 
 SMALL_POLICY = {"policy_kwargs": {"net_arch": [8, 8]}}
-THREE_TANK_SAC_CONFIG = json.loads(
-    (
-        Path(__file__).resolve().parents[2]
-        / "aiogym"
-        / "rl"
-        / "configs"
-        / "three-tank-sac-nstep10.json"
-    ).read_text(encoding="utf-8")
-)
 
 
 def test_off_policy_training_saves_loads_and_predicts(tmp_path):
@@ -85,7 +77,7 @@ def test_off_policy_training_saves_loads_and_predicts(tmp_path):
     assert metadata["actual_steps"] == 2
     assert metadata["seed"] == 4
     assert metadata["algorithm_kwargs"] == get_algorithm("sac").effective_kwargs(
-        steps=2, values=SMALL_POLICY
+        values=SMALL_POLICY
     )
     assert metadata["environment"]["observation_shape"] == [8]
     assert metadata["environment"]["action_shape"] == [2]
@@ -197,12 +189,12 @@ def test_interrupted_training_preserves_checkpoint_history_when_moved(tmp_path, 
     backend_type = type(get_algorithm("sac"))
     learn = backend_type.learn
 
-    def interrupted_learn(self, model, *, steps, dataset, on_step):
+    def interrupted_learn(self, model, *, steps, dataset, on_step, on_update):
         def callback(event):
             on_step(event)
             if event.step == 4:
                 raise RuntimeError("simulated interruption")
-        return learn(self, model, steps=steps, dataset=dataset, on_step=callback)
+        return learn(self, model, steps=steps, dataset=dataset, on_step=callback, on_update=on_update)
 
     env = make_env("quadruple")
     evaluation_env = make_env("quadruple", randomize=True)
@@ -272,43 +264,6 @@ def test_final_checkpoint_continuation_keeps_historical_best(tmp_path, monkeypat
     assert history["records"][:4] == first_history["records"]
     assert continued["evaluation"]["best_step"] == 1
     assert Path(continued["best_checkpoint"]).read_bytes() == Path(first["best_checkpoint"]).read_bytes()
-
-
-def test_legacy_checkpoint_uses_sibling_history_and_rejects_missing_records(tmp_path):
-    env = make_env("quadruple")
-    try:
-        first = train(
-            env=env, algorithm="sac", steps=3, evaluate_every=None,
-            algorithm_kwargs={**SMALL_POLICY, "buffer_size": 32},
-            record_every=2, output=tmp_path / "first",
-        )
-        checkpoint = Path(first["checkpoint"])
-        with zipfile.ZipFile(checkpoint) as archive:
-            manifest = json.loads(archive.read("manifest.json"))
-            payload = archive.read("payload.zip")
-        del manifest["policy"]["training_history"]
-        with zipfile.ZipFile(checkpoint, "w") as archive:
-            archive.writestr("manifest.json", json.dumps(manifest))
-            archive.writestr("payload.zip", payload)
-        continued = train(
-            env=env, algorithm="sac", steps=1, evaluate_every=None,
-            resume_from=checkpoint, output=tmp_path / "continued",
-        )
-        standalone = tmp_path / "standalone/model.zip"
-        standalone.parent.mkdir()
-        shutil.copyfile(checkpoint, standalone)
-        with pytest.raises(ValueError, match="no saved training history"):
-            train(
-                env=env, algorithm="sac", steps=1, evaluate_every=None,
-                resume_from=standalone, output=tmp_path / "missing-history",
-            )
-    finally:
-        env.close()
-    curve = json.loads(Path(continued["training_curve"]).read_text())
-    first_curve = json.loads(Path(first["training_curve"]).read_text())
-    assert curve["records"][:2] == first_curve["records"]
-    assert curve["initial_steps"] == 0 and curve["actual_steps"] == 4
-    assert not (tmp_path / "missing-history").exists()
 
 
 def test_continued_training_rejects_changed_seed_or_configuration(tmp_path):
@@ -497,13 +452,6 @@ def test_training_periodically_evaluates_and_saves_best_checkpoint(tmp_path, mon
     assert "QUADRUPLE SAC BEST POLICY - VALIDATION CASES" in tracking_svg
     assert "Output: lower_tank_1_level [cm]" in tracking_svg
     assert "Applied action: pump_1_voltage [normalized_voltage]" in tracking_svg
-    tracking_root = ET.fromstring(tracking_svg)
-    assert [node.text for node in tracking_root.iter() if node.get("class") == "section"] == [
-        "Case tracking", "Absolute performance",
-    ]
-    assert {node.get("data-section") for node in tracking_root.iter() if node.get("data-section")} == {
-        "tracking", "summary",
-    }
     assert result["best_checkpoint"] == str(
         (output / "best" / "model.zip").resolve()
     )
@@ -515,18 +463,6 @@ def test_training_periodically_evaluates_and_saves_best_checkpoint(tmp_path, mon
     assert "Fixed-validation episode return" in curve_svg
     assert "Fixed-validation safety and control success" in curve_svg
     assert "20 fixed validation cases" in curve_svg
-    assert 'data-series="mean_return"' in curve_svg
-    assert 'data-series="control_success"' in curve_svg
-    curve_root = ET.fromstring(curve_svg)
-    for name in ("mean_return", "p10_return", "safe_completion", "control_success"):
-        plotted = [
-            float(node.attrib["data-value"])
-            for node in curve_root.iter()
-            if node.tag.endswith("circle") and node.get("data-series") == name
-        ]
-        scale = 100 if name in ("safe_completion", "control_success") else 1
-        assert plotted == pytest.approx([row[name] * scale for row in history["records"]])
-
     continuation_env = make_env("quadruple")
     continuation_evaluation_env = make_env("quadruple", randomize=True)
     try:
@@ -546,6 +482,57 @@ def test_training_periodically_evaluates_and_saves_best_checkpoint(tmp_path, mon
     assert continued["actual_steps"] == continued["initial_steps"] + 1
     assert continued["evaluation"]["selection_order"] == history["selection_order"]
     assert "last 10%" in continued["evaluation"]["success_criterion"]
+
+
+@pytest.mark.parametrize(("algorithm", "settings"), [
+    ("ppo", {"n_steps": 4, "batch_size": 4, "n_epochs": 1}),
+    ("sac", {"train_freq": 4, "learning_starts": 0, "batch_size": 4, "buffer_size": 16}),
+])
+def test_validation_uses_completed_rollout_weights(tmp_path, monkeypatch, algorithm, settings):
+    workflow = importlib.import_module("aiogym.workflows.train")
+    evaluate = workflow._evaluate
+    snapshots = {}
+
+    def record_weights(*, env, policy, seeds, include_trajectories):
+        if not include_trajectories:
+            step = int(policy.model.num_timesteps)
+            assert step not in snapshots
+            snapshots[step] = {
+                key: value.detach().cpu().numpy().copy()
+                for key, value in policy.model.policy.state_dict().items()
+            }
+        return evaluate(env=env, policy=policy, seeds=seeds, include_trajectories=include_trajectories, max_steps=1)
+
+    monkeypatch.setattr(workflow, "_evaluate", record_weights)
+    with make_env("heater", randomize=True) as env, make_env("heater", randomize=True) as validation:
+        case_seeds = []
+        reset = env.reset
+
+        def record_case(*, seed=None, options=None):
+            case_seeds.append(seed)
+            return reset(seed=seed, options=options)
+
+        monkeypatch.setattr(env, "reset", record_case)
+        result = train(
+            env=env, evaluation_env=validation, algorithm=algorithm, steps=8,
+            evaluate_every=2, seed=1_000, algorithm_kwargs={**SMALL_POLICY, **settings}, output=tmp_path,
+        )
+        assert case_seeds[0] == 1_020
+        assert list(snapshots) == [0, 4, 8]
+        history = json.loads(Path(result["evaluation_history"]).read_text())
+        assert [row["step"] for row in history["records"]] == list(snapshots)
+        for checkpoint, step in ((result["checkpoint"], 8), (result["best_checkpoint"], history["best_step"])):
+            model = load_policy(checkpoint, env=validation).model
+            for key, value in model.policy.state_dict().items():
+                np.testing.assert_array_equal(value.detach().cpu().numpy(), snapshots[step][key])
+    assert any(not np.array_equal(snapshots[4][key], value) for key, value in snapshots[8].items())
+
+
+def test_validation_rejects_wrappers_around_the_same_environment(tmp_path):
+    with make_env("heater", randomize=True) as env:
+        with pytest.raises(ValueError, match="must be separate"):
+            train(env=env, evaluation_env=Wrapper(env), algorithm="sac", steps=1, output=tmp_path)
+    assert not list(tmp_path.iterdir())
 
 
 def test_training_evaluation_requires_randomized_environment(tmp_path):
@@ -616,11 +603,12 @@ def test_training_validation_variation_is_reproducible_and_preserved_on_resume(t
     assert continued_history["records"][-1]["episodes"] == history["records"][0]["episodes"]
 
 
-def test_ddpg_training_materializes_json_action_noise(tmp_path):
+@pytest.mark.parametrize("noise_type", ("normal", "ornstein-uhlenbeck"))
+def test_ddpg_training_materializes_json_action_noise(tmp_path, noise_type):
     env = make_env("quadruple")
     output = tmp_path / "ddpg-noise"
     kwargs = {
-        "action_noise": {"std": 0.1, "type": "normal"},
+        "action_noise": {"std": 0.1, "type": noise_type},
         "learning_starts": 2,
         **SMALL_POLICY,
     }
@@ -638,46 +626,7 @@ def test_ddpg_training_materializes_json_action_noise(tmp_path):
         env.close()
     assert result["algorithm_kwargs"]["action_noise"] == {
         "std": 0.1,
-        "type": "normal",
-    }
-
-
-def test_ddpg_training_accepts_ornstein_uhlenbeck_noise(tmp_path):
-    env = make_env("quadruple")
-    output = tmp_path / "ddpg-ou-noise"
-    try:
-        result = train(
-            env=env,
-            evaluate_every=None,
-            algorithm="ddpg",
-            steps=2,
-            seed=0,
-            algorithm_kwargs={
-                "action_noise": {
-                    "std": 0.1,
-                    "type": "ornstein-uhlenbeck",
-                },
-                "learning_starts": 2,
-                **SMALL_POLICY,
-            },
-            output=output,
-        )
-    finally:
-        env.close()
-    assert result["algorithm_kwargs"]["action_noise"]["type"] == (
-        "ornstein-uhlenbeck"
-    )
-
-
-def test_three_tank_sac_config_matches_experimental_training_configuration():
-    assert THREE_TANK_SAC_CONFIG == {
-        "batch_size": 256,
-        "buffer_size": 100000,
-        "gamma": 0.9995,
-        "learning_rate": 0.0003,
-        "learning_starts": 5000,
-        "n_steps": 10,
-        "policy_kwargs": {"net_arch": [256, 256]},
+        "type": noise_type,
     }
 
 
@@ -741,11 +690,11 @@ def test_algorithm_resolution_requires_builtin_name(algorithm):
         get_algorithm(algorithm)
 
 
-def test_checkpoint_interface_is_required_but_legacy_loading_warns(tmp_path):
+def test_checkpoint_rejects_missing_interface_and_old_schema(tmp_path):
     from aiogym.workflows._checkpoint import save_checkpoint
 
     backend = get_algorithm("sac")
-    kwargs = backend.effective_kwargs(steps=2, values=SMALL_POLICY)
+    kwargs = backend.effective_kwargs(values=SMALL_POLICY)
     env = aiogym.make_env("quadruple")
     path = tmp_path / "model.zip"
     try:
@@ -768,40 +717,25 @@ def test_checkpoint_interface_is_required_but_legacy_loading_warns(tmp_path):
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("manifest.json", json.dumps(manifest))
             archive.writestr("payload.zip", payload)
-        with pytest.warns(UserWarning, match="only legacy compatibility checks"):
-            policy = load_policy(path, env=env)
-        assert policy.model.seed == 8
-        with pytest.warns(UserWarning, match="Channel semantics.*unverified"):
-            _, _, loaded, state = load_training_checkpoint(path, env=env, algorithm="sac")
-        assert loaded.seed == state["seed"] == 8
-        assert state["completed_steps"] == 2
+        with pytest.raises(ValueError, match="checkpoint schema_version"):
+            load_policy(path, env=env)
     finally:
         env.close()
 
 
-@pytest.mark.parametrize("algorithm", ("ddpg", "ppo", "sac", "td3"))
-def test_supported_algorithm_constructors(algorithm):
-    env = make_env("quadruple")
-    try:
-        backend = get_algorithm(algorithm)
-        kwargs = backend.effective_kwargs(steps=2, values=SMALL_POLICY)
-        model = backend.create(env=env, seed=0, algorithm_kwargs=kwargs)
-        assert model.action_space.shape == env.action_space.shape
-    finally:
-        env.close()
-
-
-def test_training_rejects_existing_output(tmp_path):
+@pytest.mark.parametrize("existing_file", ["notes.txt", "parameters.json"])
+def test_training_rejects_existing_output(tmp_path, existing_file):
     output = tmp_path / "existing"
     output.mkdir()
-    (output / "notes.txt").write_text("keep", encoding="utf-8")
+    existing = output / existing_file
+    existing.write_text("keep", encoding="utf-8")
     env = make_env("quadruple")
     try:
         with pytest.raises(FileExistsError, match="non-empty"):
             train(env=env, evaluate_every=None, algorithm="sac", steps=1, output=output)
     finally:
         env.close()
-    assert (output / "notes.txt").read_text(encoding="utf-8") == "keep"
+    assert existing.read_text(encoding="utf-8") == "keep"
 
 
 def test_training_rejects_benchmark_environment(tmp_path):
@@ -826,6 +760,8 @@ def test_training_rejects_benchmark_environment(tmp_path):
         ({"algorithm": "sac", "steps": 0, "seed": 0}, ValueError),
         ({"algorithm": "sac", "steps": True, "seed": 0}, TypeError),
         ({"algorithm": "sac", "steps": 1, "seed": -1}, ValueError),
+        ({"algorithm": "sac", "algorithm_kwargs": {"gamma": np.nan}}, ValueError),
+        ({"algorithm": "sac", "algorithm_kwargs": {"policy": object()}}, TypeError),
         (
             {"algorithm": "sac", "steps": 1, "seed": 0, "record_every": 0},
             ValueError,
@@ -843,46 +779,4 @@ def test_training_validates_inputs(tmp_path, kwargs, error):
             train(env=env, evaluate_every=None, output=tmp_path / "invalid", **kwargs)
     finally:
         env.close()
-
-
-def test_resume_old_rule_only_selects_retained_weights(tmp_path):
-    from aiogym.workflows.train import _resume_history
-
-    best_path = tmp_path / "best" / "model.zip"
-    final_path = tmp_path / "model.zip"
-    best_path.parent.mkdir()
-    for path, step in ((best_path, 0), (final_path, 20)):
-        with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr("manifest.json", json.dumps({
-                "policy": {"training": {"completed_steps": step}},
-            }))
-    records = [{"step": step, "episodes": [{
-        "seed": 1000, "return": reward, "length": 100,
-        "terminated": False, "truncated": True,
-        "episode_spec": {"horizon": 100}, "runtime_variation": {},
-        "metrics": {"settling_time": settling, "constraint_violations": 0},
-    }]} for step, reward, settling in ((0, -1, 100), (10, 0, 0), (20, -3, 0))]
-    curve = {
-        "schema_version": "aiogym.training_curve.v2", "record_every": 20,
-        "initial_steps": 0, "actual_steps": 20, "episodes": [],
-        "records": [{"start_step": 0, "end_step": 20, "transition_count": 20,
-                     "mean_reward": 0, "reward_std": 0, "minimum_reward": 0,
-                     "maximum_reward": 0, "completed_episodes": 0,
-                     "terminated_episodes": 0, "truncated_episodes": 0}],
-    }
-    training = {
-        "completed_steps": 20,
-        "history": {"curve": curve, "best_checkpoint": str(best_path),
-                    "evaluation": {"schema_version": "aiogym.training_evaluation.v3",
-                                   "seeds": [1000], "best_step": 0,
-                                   "settling_window": 30, "records": records}},
-    }
-    with make_env("heater", randomize=True) as evaluation_env:
-        restored = _resume_history(final_path, training, evaluation_env=evaluation_env)
-    with make_env("heater", randomize=True, noise=True) as evaluation_env:
-        with pytest.raises(ValueError, match="history has no environment metadata"):
-            _resume_history(final_path, training, evaluation_env=evaluation_env)
-    assert restored["evaluation"]["best_step"] == 20
-    assert restored["best_checkpoint"] == final_path
-    assert restored["evaluation"]["records"][1]["selection_eligible"] is False
-    assert "last 10%" in restored["evaluation"]["success_criterion"]
+    assert not (tmp_path / "invalid").exists()

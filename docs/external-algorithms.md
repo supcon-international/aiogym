@@ -10,10 +10,11 @@ Use AIO-Gym as a Gymnasium simulation environment for your own training code. Fo
 | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `env = aiogym.make_env("heater", randomize=True)` | Creates the scenario environment; `randomize=True` samples feasible initial conditions and targets on reset.                                          |
 | `env.reset(seed=...)`                             | Starts a new episode and returns `(observation, info)`. Supply a seed to reproduce a case; omit it to continue the random sequence.                   |
+| `env.set_parameters({...})`                       | Changes the supplied parameters. Reset before stepping and recreate existing controllers; see [parameter updates](user-guide.md#inspect-and-configure-an-environment). |
 | `env.step(action)`                                | Advances one control interval and returns `(observation, reward, terminated, truncated, info)`.                                                       |
 | `env.observation_space`, `env.action_space`       | Gymnasium spaces defining array shapes and bounds; the algorithm must support continuous `Box` actions.                                               |
 | `env.observations`, `env.actions`                 | Ordered channel definitions, including physical meanings, units, and normalization.                                                                   |
-| `env.describe()`                                  | Independent environment and current-episode description; `env.describe()["environment"]` includes the step duration `control_dt` and its `time_unit`. |
+| `env.describe()`                                  | Describes the environment and current episode; `env.describe()["environment"]` includes the step duration `control_dt` and its `time_unit`. |
 | `env.close()`                                     | Releases environment resources; `with aiogym.make_env(...) as env:` calls it on exit.                                                                 |
 
 For `step()` in AIO-Gym, `terminated=True` indicates a safety violation or task-defined batch completion, which can be successful; `truncated=True` indicates a time limit. These use Gymnasium's standard ending flags.
@@ -41,7 +42,7 @@ Create a separate `test_env` with the observation/action interface used in train
 import aiogym
 
 scenario = "heater"
-output = f"runs/{scenario}/demos/external-evaluation-001"
+output = f"runs/_scratch/external-evaluation-001/{scenario}"
 
 with aiogym.make_env(scenario, benchmark="tracking") as test_env:
     result = aiogym.evaluate(

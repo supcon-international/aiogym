@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from copy import deepcopy
-from numbers import Real
 from types import MappingProxyType
 from typing import Any
 
@@ -13,6 +11,7 @@ import numpy as np
 
 from aiogym.core.information import state_limit_rules
 
+from aiogym.core.model import resolve_parameters
 from aiogym.core.model import PhysicsModelBase
 
 
@@ -167,9 +166,6 @@ class ExtractionModel(PhysicsModelBase):
         )
         return defaults
 
-    def action_slew_limits(self):
-        return None
-
     def default_setpoint_vector(self):
         return [0.30]
 
@@ -204,7 +200,7 @@ class ExtractionModel(PhysicsModelBase):
         return liquid, gas
 
     def _dynamics(self, state, action, disturbances):
-        context = self._resolve_disturbances(disturbances)
+        context = disturbances
         liquid_flow, gas_flow = self._physical_flows(action)
         liquid_volume = float(self.p["liquid_stage_volume"])
         gas_volume = float(self.p["gas_stage_volume"])
@@ -467,27 +463,7 @@ class ExtractionModel(PhysicsModelBase):
 
 
 def _resolved_parameters(defaults, overrides):
-    if overrides is None:
-        supplied = {}
-    elif not isinstance(overrides, Mapping):
-        raise TypeError("parameters must be a mapping or None")
-    else:
-        supplied = dict(overrides)
-    if any(not isinstance(name, str) for name in supplied):
-        raise TypeError("parameter keys must be strings")
-    unknown = sorted(set(supplied) - set(defaults))
-    if unknown:
-        raise ValueError(
-            f"unknown extraction parameters: {unknown}; available: {sorted(defaults)}"
-        )
-    resolved = deepcopy(defaults)
-    for name, value in supplied.items():
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f"extraction parameter {name!r} must be numeric")
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError(f"extraction parameter {name!r} must be finite")
-        resolved[name] = number
+    resolved = resolve_parameters(defaults, overrides, scenario="extraction")
     for name in (
         "liquid_stage_volume",
         "gas_stage_volume",

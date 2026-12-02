@@ -13,7 +13,7 @@ Fired-heater surrogate: combustion, firebox heat storage, process-side heat tran
 | Action | `[air_damper, fuel_valve]`, each in `[0, 1]`; scaled by `maximum_air_flow` / `maximum_fuel_flow` |
 | Observation | 5 normalized values: 3 states, oxygen reference, outlet-temperature reference |
 | Disturbances | `feed_temperature`, `ambient_temperature`, `feed_flow`, `fuel_heating_value_factor`; hidden from policy |
-| Timing | Control `1 s`; integration substep ≤ `0.05 s` |
+| Timing | Control `1 s` |
 
 ## Default task
 
@@ -23,9 +23,6 @@ Fired-heater surrogate: combustion, firebox heat storage, process-side heat tran
 | Initial state / action | `(758.714286, 370, 3)` / `(0.383882, 0.758275)` |
 | Target from reset | `(4%, 366 degC)` |
 | Horizon | `300 steps = 300 s` |
-
-The steady-state inverse solves heat balances and the lean air/fuel ratio;
-infeasible states/actions return no operating point rather than a clipped solution.
 
 ## Reward and success
 
@@ -48,14 +45,13 @@ Tolerances are 2% of the error scales; safety limits are listed separately below
 | PI temperature → fuel `(Kp, Ki, Kd)` | `(0.025, 0.0003, 0)`; cross gains zero |
 | MPC prediction / replanning | 30 × 1 s actions / execute 2, replan every 2 s |
 | MPC move / steady-input weights | `5` / `1` per actuator |
-| MPC linearization reference | Model-derived steady input |
 
 ## Training variation
 
 | Option | Sampling |
 |---|---|
 | `randomize=True` | Feasible interior equilibrium → independently sampled target; 300 steps |
-| `boundary_probability=p` | Fraction `p` uses the boundary pre-run below |
+| `boundary_probability=p` | Fraction `p` starts near the high-temperature / low-oxygen boundary |
 | `disturbance=True` | All 4 disturbances; start step `70–120`, duration `100–min(160, 240-start)`, restored by 240 |
 
 Noise, delay, and faults use the [shared options](../user-guide.md#inspect-and-configure-an-environment).
@@ -71,23 +67,17 @@ Noise, delay, and faults use the [shared options](../user-guide.md#inspect-and-c
 Ranking: **unsafe rate → mean cumulative return**. Standard cases: seeds `0–19`.
 [Shared evaluation rules](../user-guide.md#metrics-and-ranking).
 
-<details>
-<summary>Case sampling and recovery windows</summary>
+### Test conditions
 
 | Setting | Range / rule |
 |---|---|
 | Tracking envelope | Oxygen `2.5–5.0%`, outlet `364–372 degC`; minimum move `0.4 percentage points` / `2 degC` |
-| Equilibrium acceptance | Both actions `0.05–0.95`; zero model derivative at start/target |
 | Disturbance timing | Start `140–240`, duration `200–320` steps |
 | Disturbance values | Feed `255–305 degC`, ambient `5–35 degC`, flow `75–105 kg/s`, fuel factor `0.85–1.15` |
-| Disturbed feasibility | Default `(3%, 370 degC)` target must have an exact equilibrium with both actions `0.05–0.95` |
-| Boundary construction | Two-stage forward pre-run; the 450 s recovery begins after reaching the sampled boundary |
-
-</details>
 
 ## Parameters and model scope
 
-Query `aiogym.list_parameters("heater")` or the configured `env.describe()["parameters"]`.
+Query `aiogym.list_parameters("heater")` or `env.parameters` on an existing environment.
 
 | Constraint / scope | Meaning |
 |---|---|

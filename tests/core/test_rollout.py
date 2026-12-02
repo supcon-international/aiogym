@@ -3,14 +3,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from aiogym.core.env import make_env
+from aiogym import make_env
 from aiogym.core.rollout import rollout
 from tests.core.test_env import make_toy_scenario
 
 
 class ConstantPolicy:
-    env = None
-
     def __init__(self, value: float):
         self.value = value
         self.seed = None

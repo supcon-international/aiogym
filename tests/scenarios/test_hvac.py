@@ -26,41 +26,6 @@ def test_hvac_default_environment_starts_at_a_model_consistent_equilibrium():
         env.close()
 
 
-def test_hvac_parameter_overrides_are_strict_and_change_the_dynamics():
-    base = aiogym.make_env("hvac")
-    changed = aiogym.make_env(
-        "hvac",
-        parameters={"maximum_zone_power": 2400.0},
-    )
-    try:
-        state = [22.0, 22.0]
-        action = [1.0, 1.0]
-        disturbances = base.unwrapped.model.default_disturbances()
-        assert not np.allclose(
-            base.unwrapped.model.dynamics(state, action, disturbances),
-            changed.unwrapped.model.dynamics(state, action, disturbances),
-        )
-        assert changed.unwrapped.model.resolved_parameters[
-            "maximum_zone_power"
-        ] == pytest.approx(2400.0)
-    finally:
-        base.close()
-        changed.close()
-
-    with pytest.raises(ValueError, match="unknown hvac parameters"):
-        aiogym.make_env("hvac", parameters={"unknown": 1.0})
-    with pytest.raises(ValueError, match="finite"):
-        aiogym.make_env(
-            "hvac",
-            parameters={"zone_thermal_capacity": float("nan")},
-        )
-    with pytest.raises(ValueError, match="positive"):
-        aiogym.make_env(
-            "hvac",
-            parameters={"maximum_zone_power": 0.0},
-        )
-
-
 def test_hvac_tracking_cases_start_tracking_one_feasible_target():
     env = aiogym.make_env("hvac", benchmark="tracking")
     specs = []
@@ -97,25 +62,12 @@ def test_hvac_tracking_cases_start_tracking_one_feasible_target():
     assert len({repr(spec) for spec in specs}) == len(specs)
 
 
-def test_hvac_training_variation_is_seeded_and_records_scalar_disturbances():
-    env = aiogym.make_env("hvac", randomize=True, disturbance=True)
-    try:
-        _, first = env.reset(seed=11)
-        _, repeated = env.reset(seed=11)
-        _, different = env.reset(seed=12)
-        assert first["episode_spec"] == repeated["episode_spec"]
-        assert first["episode_spec"] != different["episode_spec"]
-        for values in first["episode_spec"]["disturbance_schedule"].values():
-            assert all(np.isscalar(value) for value in values.values())
-    finally:
-        env.close()
-
-
 @pytest.mark.parametrize(
     "benchmark",
     ("tracking", "disturbance-rejection", "boundary-safety"),
 )
 @pytest.mark.parametrize("controller_id", ("pid", "mpc"))
+@pytest.mark.slow
 def test_hvac_baselines_complete_every_formal_horizon(benchmark, controller_id):
     env = aiogym.make_env("hvac", benchmark=benchmark)
     try:

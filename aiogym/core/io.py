@@ -85,8 +85,6 @@ def write_json(path: str | Path, value: Any, *, overwrite: bool = False) -> Path
 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists() and not overwrite:
-        raise FileExistsError(f"refusing to overwrite existing artifact: {target}")
     return _atomic_write(target, canonical_json_bytes(value), overwrite=overwrite)
 
 
@@ -102,13 +100,19 @@ def _atomic_write(target: Path, payload: bytes, *, overwrite: bool) -> Path:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        if target.exists() and not overwrite:
-            raise FileExistsError(f"refusing to overwrite existing artifact: {target}")
-        os.replace(temporary, target)
+        publish_file(temporary, target, overwrite=overwrite)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
     return target
+
+
+def publish_file(temporary: Path, target: Path, *, overwrite: bool) -> None:
+    """Publish a completed temporary file on the same filesystem; caller owns cleanup."""
+    if overwrite:
+        os.replace(temporary, target)
+    else:
+        # An existing directory entry makes link fail atomically.
+        os.link(temporary, target)
 
 
 __all__ = [
@@ -117,5 +121,6 @@ __all__ = [
     "deep_freeze",
     "deep_thaw",
     "jsonable",
+    "publish_file",
     "write_json",
 ]

@@ -1,9 +1,38 @@
 from __future__ import annotations
 
+import copy
+import subprocess
+import sys
+
+import gymnasium as gym
 import numpy as np
 import pytest
 
 import aiogym
+from aiogym import make_env
+from aiogym.rl.sb3 import SB3CheckpointPolicy
+from aiogym.workflows._metadata import (
+    environment_metadata,
+    validate_environment_compatibility,
+)
+
+
+def test_sb3_adapter_uses_predict_without_importing_sb3_at_module_import():
+    code = (
+        "import sys; import aiogym.rl.sb3; "
+        "assert 'stable_baselines3' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+    class FakeModel:
+        def predict(self, observation, deterministic=True):
+            assert deterministic
+            return np.asarray([0.25, 0.75], dtype=np.float32), None
+
+    policy = SB3CheckpointPolicy(FakeModel(), algorithm="sac", checkpoint="fake.zip")
+    action = policy.act(np.zeros(3), {})
+    assert action.tolist() == pytest.approx([0.25, 0.75])
+    assert policy.metadata()["algorithm"] == "sac"
 
 
 def test_load_policy_rejects_non_aiogym_checkpoint(tmp_path):
@@ -109,3 +138,39 @@ def test_observation_function_works_in_all_public_policy_workflows(tmp_path):
     assert comparison["evaluations"]["mine"]["aggregate"] == evaluation["aggregate"]
     episode = aiogym.DatasetReader(collected["path"]).load_episode(0)
     np.testing.assert_allclose(episode.array("action"), [[0.4, 0.75]] * 2)
+
+
+def test_equal_shapes_do_not_imply_equal_channel_semantics():
+    env = make_env("heater")
+    try:
+        metadata = environment_metadata(env)
+        validate_environment_compatibility(metadata, env)
+        reordered = copy.deepcopy(metadata)
+        reordered["policy_interface"]["observation"].reverse()
+        changed_unit = copy.deepcopy(metadata)
+        changed_unit["policy_interface"]["action"][0]["unit"] = "different-unit"
+        changed_version = copy.deepcopy(metadata)
+        changed_version["policy_interface"]["version"] += 1
+        for incompatible in (reordered, changed_unit, changed_version):
+            with pytest.raises(ValueError, match="policy_interface is incompatible"):
+                validate_environment_compatibility(incompatible, env)
+    finally:
+        env.close()
+
+
+def test_wrapper_must_declare_its_actual_interface():
+    env = make_env("heater")
+    try:
+        with pytest.raises(TypeError, match="explicitly implement policy_interface"):
+            environment_metadata(gym.Wrapper(env))
+
+        class WrongBounds(gym.Wrapper):
+            def policy_interface(self):
+                interface = self.env.policy_interface()
+                interface["action"][0]["high"] = 0.5
+                return interface
+
+        with pytest.raises(ValueError, match="action high does not match space"):
+            environment_metadata(WrongBounds(env))
+    finally:
+        env.close()

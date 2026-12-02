@@ -4,6 +4,32 @@ from __future__ import annotations
 import numpy as np
 
 from ._context import controller_inputs
+from aiogym.core.model import pid_step
+
+
+def resolve_pid_config(env, defaults, overrides):
+    """Compile named terms, then apply any user-specified kp, ki or kd matrix."""
+    config = {**defaults, **overrides}
+    if "matrix_terms" in config:
+        actions = [row["name"] for row in env.model.action_schema()]
+        outputs = [row["name"] for row in env.model.output_schema()]
+        matrices = {name: np.zeros((len(actions), len(outputs))) for name in ("kp", "ki", "kd")}
+
+        def index(names, channel, kind):
+            try:
+                return names.index(channel)
+            except ValueError as error:
+                raise ValueError(f"unknown PID {kind} {channel!r}") from error
+
+        for term in config.pop("matrix_terms"):
+            row = index(actions, term["actuator"], "actuator")
+            column = index(outputs, term["output"], "output")
+            for name, matrix in matrices.items():
+                matrix[row, column] += float(term[name])
+        config.update({name: overrides.get(name, matrix) for name, matrix in matrices.items()})
+    if "kp" not in config:
+        raise ValueError(f"scenario {env.scenario.id!r} has no PID controller")
+    return config
 
 
 class PIDPolicy:
@@ -34,8 +60,9 @@ class PIDPolicy:
         self.kd = _gain_matrix(
             "kd", np.zeros_like(self.kp) if kd is None else kd, action_dim, output_dim
         )
-        default_bias = np.asarray(env.model.default_action(), dtype=float)
-        self.bias = np.asarray(default_bias if bias is None else bias, dtype=float)
+        if bias is None or (isinstance(bias, str) and bias == "default_action"):
+            bias = env.model.default_action()
+        self.bias = np.asarray(bias, dtype=float)
         if self.bias.shape != (action_dim,):
             raise ValueError(
                 f"PID bias must have shape {(action_dim,)}, got {self.bias.shape}"
@@ -50,7 +77,7 @@ class PIDPolicy:
         self.bias_reference = None
 
     def act(self, observation, context):
-        measured, setpoint, _ = controller_inputs(
+        measured, setpoint = controller_inputs(
             self.env,
             observation,
             context,
@@ -86,32 +113,21 @@ class PIDPolicy:
             self.active_bias = candidate_bias
             self.bias_reference = reference.copy()
             self.integral.fill(0.0)
-        dt = float(self.env.control_dt)
-        error = reference - measurement
-        derivative = (
-            np.zeros_like(measurement)
-            if self.previous_measurement is None
-            else (measurement - self.previous_measurement) / dt
+        action, self.integral = pid_step(
+            measurement,
+            reference,
+            integral=self.integral,
+            previous_measurement=self.previous_measurement,
+            kp=self.kp,
+            ki=self.ki,
+            kd=self.kd,
+            bias=self.active_bias,
+            dt=float(self.env.control_dt),
+            low=self.env.action_space.low,
+            high=self.env.action_space.high,
         )
         self.previous_measurement = measurement.copy()
-        candidate_integral = self.integral + self.ki @ error * dt
-        raw = (
-            self.active_bias
-            + self.kp @ error
-            + candidate_integral
-            - self.kd @ derivative
-        )
-        clipped = np.clip(raw, self.env.action_space.low, self.env.action_space.high)
-        correction = self.ki @ error
-        accept = np.logical_or(
-            np.isclose(raw, clipped),
-            np.logical_or(
-                np.logical_and(raw > self.env.action_space.high, correction < 0.0),
-                np.logical_and(raw < self.env.action_space.low, correction > 0.0),
-            ),
-        )
-        self.integral = np.where(accept, candidate_integral, self.integral)
-        return clipped.astype(np.float32)
+        return action
 
     def metadata(self):
         metadata = {
@@ -138,4 +154,4 @@ def _gain_matrix(name, value, rows, columns):
     return matrix
 
 
-__all__ = ["PIDPolicy"]
+__all__ = ["PIDPolicy", "pid_step"]

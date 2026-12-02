@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import importlib
 import platform
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -19,6 +19,7 @@ from .algorithms import (
     BehaviorCloningHook,
     TrainingStep,
     TrainingStepCallback,
+    training_case_seed,
 )
 from .behavior_cloning import BEHAVIOR_CLONING_ALGORITHMS, behavior_clone
 
@@ -41,7 +42,6 @@ class SB3CheckpointPolicy:
         algorithm: str,
         checkpoint: str | Path,
     ):
-        self.env = None
         self.model = model
         self.algorithm = algorithm.lower()
         self.checkpoint = str(checkpoint)
@@ -51,8 +51,7 @@ class SB3CheckpointPolicy:
 
     def act(self, observation, context):
         del context
-        predicted = self.model.predict(observation, deterministic=True)
-        action = predicted[0] if isinstance(predicted, tuple) else predicted
+        action, _ = self.model.predict(observation, deterministic=True)
         return np.asarray(action, dtype=np.float32)
 
     def metadata(self):
@@ -76,10 +75,8 @@ class SB3AlgorithmBackend:
     def effective_kwargs(
         self,
         *,
-        steps: int,
         values: Mapping[str, Any],
     ) -> Mapping[str, Any]:
-        del steps
         resolved = copy.deepcopy(dict(values))
         resolved.setdefault("policy", "MlpPolicy")
         return jsonable(resolved)
@@ -92,10 +89,7 @@ class SB3AlgorithmBackend:
         algorithm_kwargs: Mapping[str, Any],
     ):
         model_kwargs = copy.deepcopy(dict(algorithm_kwargs))
-        try:
-            policy = model_kwargs.pop("policy")
-        except KeyError as error:
-            raise KeyError("SB3 algorithm kwargs are missing policy") from error
+        policy = model_kwargs.pop("policy")
         action_noise = model_kwargs.get("action_noise")
         if action_noise is not None:
             model_kwargs["action_noise"] = _materialize_action_noise(
@@ -116,6 +110,7 @@ class SB3AlgorithmBackend:
         steps: int,
         dataset,
         on_step: TrainingStepCallback,
+        on_update: Callable[[int], None] | None = None,
     ) -> int:
         del dataset
         try:
@@ -126,11 +121,17 @@ class SB3AlgorithmBackend:
                 "install `aiogym[rl]`"
             ) from error
         initial_num_timesteps = int(model.num_timesteps)
+        model.get_env().seed(training_case_seed(model.seed + initial_num_timesteps))
 
         class TransitionCallback(BaseCallback):
             def __init__(self):
                 super().__init__(verbose=0)
                 self.last_step = 0
+
+            def _on_rollout_start(self):
+                # At this boundary SB3 has finished training on the preceding rollout.
+                if self.last_step and on_update is not None:
+                    on_update(self.last_step)
 
             def _on_step(self):
                 rewards = np.asarray(self.locals["rewards"], dtype=float).reshape(-1)
@@ -164,6 +165,8 @@ class SB3AlgorithmBackend:
             callback=callback,
             reset_num_timesteps=False,
         )
+        if on_update is not None:
+            on_update(callback.last_step)
         return callback.last_step
 
     def save(self, model, payload: Path) -> None:

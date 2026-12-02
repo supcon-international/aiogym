@@ -16,22 +16,35 @@ from aiogym.core.rollout import rollout
 
 from ._metadata import environment_metadata, policy_metadata_for_environment
 
-EVALUATION_SCHEMA_VERSION = "aiogym.evaluation.v6"
-_POLICY_EVALUATION_SCHEMA_VERSION = "aiogym.evaluation.v5"
+TRAINING_EVALUATION_SCHEMA_VERSION = "aiogym.training_evaluation.v5"
+EVALUATION_SCHEMA_VERSION = "aiogym.evaluation.v7"
+_POLICY_EVALUATION_SCHEMA_VERSION = "aiogym.evaluation.v6"
 
 
 def evaluate(
     *,
-    env,
     policies: Mapping[str, Any],
-    seeds: Sequence[int],
+    env=None,
+    seeds: Sequence[int] | None = None,
+    protocol: Mapping[str, Any] | str | Path | None = None,
+    reference_policy: str | None = None,
     max_steps: int | None = None,
     output: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Evaluate one or more named policies on the same ordered cases.
+    """Evaluate named policies on a single environment or a platform protocol.
 
-    Values may be controller names, Policy objects, or observation-to-action
-    callables. Every returned evaluation includes all episode trajectories.
+    Use `env` and `seeds` for single-scene benchmarks. Alternatively supply
+    `protocol` as a JSON manifest or a path to one. The protocol owns its
+    environments, cases and splits. Optional export writes `protocol.json`
+    with the manifest, summaries and scored cases. For multiple controllers,
+    the report also includes one comparison row per controller and exports
+    comparison.md and comparison.png. Gaps use the named reference_policy,
+    defaulting to the first supplied controller. Online adaptation reports
+    include adaptation_curve and export adaptation-curve.png, showing held-out
+    tracking error against the number of interactions with the test device.
+
+    In single-scene mode, values may be controller names, Policy objects, or
+    observation-to-action callables. Each evaluation includes all trajectories.
     Omit output to return data without writing files. Otherwise, output must
     be a new or empty directory for comparison.json, trajectories.npz and
     comparison.svg. The caller retains ownership of env.
@@ -41,6 +54,16 @@ def evaluate(
     labels = tuple(policies)
     if any(not isinstance(label, str) or not label.strip() for label in labels):
         raise ValueError("policy labels must be non-empty strings")
+    if protocol is not None:
+        if env is not None or seeds is not None:
+            raise ValueError("protocol supplies its own environments and seeds")
+        from .protocols import _evaluate_protocol
+
+        return _evaluate_protocol(protocol, policies, _max_steps(max_steps), output, reference_policy)
+    if reference_policy is not None:
+        raise ValueError("reference_policy requires a platform protocol")
+    if env is None or seeds is None:
+        raise TypeError("single-scene evaluation requires env and seeds")
     directory = None
     if output is not None:
         from ._evaluation_report import _prepare_output_directory, _write_evaluation_report
@@ -54,7 +77,6 @@ def evaluate(
             seeds=seeds,
             max_steps=max_steps,
             include_trajectories=True,
-            include_trajectory_summary=True,
         )
         for label in labels
     }
@@ -128,8 +150,7 @@ def evaluate(
     return result
 
 
-def _evaluate(*, env, policy, seeds, max_steps=None, include_trajectories,
-              include_trajectory_summary=False):
+def _evaluate(*, env, policy, seeds, max_steps=None, include_trajectories):
     resolved_seeds = _validate_seeds(seeds)
     rollout_limit = _max_steps(max_steps)
     resolved_policy = resolve_policy(policy, env=env)
@@ -231,9 +252,102 @@ def _evaluate(*, env, policy, seeds, max_steps=None, include_trajectories,
     }
     if include_trajectories:
         result["trajectory_schema"] = _trajectory_schema(base_env, episodes)
-    if include_trajectory_summary:
-        result["trajectory_summary"] = _trajectory_summary(episodes)
     return result
+
+
+def _validation_rows(history, curve):
+    if history.get("schema_version") != TRAINING_EVALUATION_SCHEMA_VERSION:
+        raise ValueError("unsupported validation history schema")
+    if (
+        not isinstance(history.get("success_criterion"), str)
+        or not history["success_criterion"].strip()
+    ):
+        raise ValueError("validation history requires success_criterion")
+    seeds = history.get("seeds")
+    records = history.get("records")
+    if (
+        not isinstance(seeds, list)
+        or not seeds
+        or any(
+            isinstance(seed, bool) or not isinstance(seed, int) or seed < 0
+            for seed in seeds
+        )
+        or len(set(seeds)) != len(seeds)
+    ):
+        raise ValueError("validation seeds must be distinct non-negative integers")
+    if not isinstance(records, list) or not records:
+        raise ValueError("validation records must be a non-empty list")
+    previous_step = int(curve["initial_steps"]) - 1
+    cases = None
+    rows = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            raise TypeError("validation record must be a mapping")
+        step = _integer_field(record, "step", minimum=0)
+        if not previous_step < step <= curve["actual_steps"]:
+            raise ValueError(
+                "validation steps must increase within the training interval"
+            )
+        previous_step = step
+        episodes = record.get("episodes")
+        if (
+            not isinstance(episodes, list)
+            or not all(isinstance(episode, Mapping) for episode in episodes)
+            or [episode.get("seed") for episode in episodes] != seeds
+        ):
+            raise ValueError(
+                "each validation record must contain the same ordered seeds"
+            )
+        current_cases = []
+        for episode in episodes:
+            spec = episode.get("episode_spec")
+            metrics = episode.get("metrics")
+            if not isinstance(spec, Mapping) or not isinstance(metrics, Mapping):
+                raise ValueError("validation episodes require episode_spec and metrics")
+            current_cases.append((spec, episode.get("runtime_variation", {})))
+            _finite_field(episode, "return")
+        if cases is None:
+            cases = current_cases
+        elif cases != current_cases:
+            raise ValueError("validation cases must remain fixed across records")
+        summary = _validation_summary(episodes)
+        rows.append(
+            {
+                "step": step,
+                **summary,
+                "safe_completion": summary["safe_completion"] * 100,
+                "control_success": summary["control_success"] * 100,
+            }
+        )
+    if (
+        rows[0]["step"] != curve["initial_steps"]
+        or rows[-1]["step"] != curve["actual_steps"]
+    ):
+        raise ValueError("validation must cover the initial and final training steps")
+    best_step = _integer_field(history, "best_step", minimum=0)
+    if best_step not in [row["step"] for row in rows]:
+        raise ValueError("best_step must identify a validation record")
+    return rows
+
+
+def _integer_field(row: Mapping[str, Any], name: str, *, minimum: int) -> int:
+    if name not in row:
+        raise ValueError(f"training curve row is missing {name!r}")
+    value = row[name]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"training curve {name} must be an integer")
+    if value < minimum:
+        raise ValueError(f"training curve {name} must be at least {minimum}")
+    return value
+
+
+def _finite_field(row: Mapping[str, Any], name: str) -> float:
+    if name not in row:
+        raise ValueError(f"training curve row is missing {name!r}")
+    value = float(row[name])
+    if not math.isfinite(value):
+        raise ValueError(f"training curve {name} must be finite")
+    return value
 
 
 def _validation_summary(episodes):
@@ -263,7 +377,6 @@ def _validation_summary(episodes):
         "p10_return": float(np.quantile(returns, 0.1)),
         "safe_completion": float(np.mean(safe)),
         "control_success": float(np.mean(successful)),
-        "episode_length": float(np.mean([episode["length"] for episode in episodes])),
     }
 
 
@@ -390,123 +503,6 @@ def _named_schema(rows) -> list[dict[str, Any]]:
                 resolved["high"] = high
         schema.append(resolved)
     return schema
-
-
-def _trajectory_summary(episodes) -> dict[str, Any]:
-    trajectories = [row["trajectory"] for row in episodes]
-    return {
-        "physical_time": _scalar_band(trajectories, "physical_time"),
-        "true_state": _vector_band(trajectories, "true_state"),
-        "output": _vector_band(trajectories, "output"),
-        "reference": _vector_band(trajectories, "reference"),
-        "commanded_action": _vector_band(trajectories, "commanded_action"),
-        "channel_action": _vector_band(trajectories, "channel_action"),
-        "applied_action": _vector_band(trajectories, "applied_action"),
-        "reward": _scalar_band(trajectories, "reward"),
-        "disturbance": _mapping_bands(
-            trajectories,
-            "disturbance",
-            missing_is_zero=False,
-        ),
-        "constraint_costs": _mapping_bands(
-            trajectories,
-            "constraint_costs",
-            missing_is_zero=True,
-        ),
-        "minimum_safety_margin": _scalar_band(
-            trajectories,
-            "minimum_safety_margin",
-        ),
-    }
-
-
-def _vector_band(trajectories, field) -> dict[str, Any]:
-    medians = []
-    minima = []
-    maxima = []
-    samples = []
-    for step in range(_maximum_field_length(trajectories, field)):
-        values = [
-            np.asarray(trajectory[field][step], dtype=float)
-            for trajectory in trajectories
-            if step < len(trajectory[field])
-        ]
-        matrix = np.stack(values)
-        if not np.isfinite(matrix).all():
-            raise ValueError(f"trajectory field {field!r} must contain finite values")
-        medians.append(np.median(matrix, axis=0).tolist())
-        minima.append(np.min(matrix, axis=0).tolist())
-        maxima.append(np.max(matrix, axis=0).tolist())
-        samples.append(len(values))
-    return {
-        "median": medians,
-        "min": minima,
-        "max": maxima,
-        "samples": samples,
-    }
-
-
-def _scalar_band(trajectories, field) -> dict[str, Any]:
-    medians = []
-    minima = []
-    maxima = []
-    samples = []
-    for step in range(_maximum_field_length(trajectories, field)):
-        values = np.asarray(
-            [
-                trajectory[field][step]
-                for trajectory in trajectories
-                if step < len(trajectory[field])
-            ],
-            dtype=float,
-        )
-        if values.size == 0 or not np.isfinite(values).all():
-            raise ValueError(f"trajectory field {field!r} must contain finite values")
-        medians.append(float(np.median(values)))
-        minima.append(float(np.min(values)))
-        maxima.append(float(np.max(values)))
-        samples.append(int(values.size))
-    return {
-        "median": medians,
-        "min": minima,
-        "max": maxima,
-        "samples": samples,
-    }
-
-
-def _mapping_bands(trajectories, field, *, missing_is_zero) -> dict[str, Any]:
-    names = sorted(
-        {
-            name
-            for trajectory in trajectories
-            for row in trajectory[field]
-            for name in row
-        }
-    )
-    bands = {}
-    for name in names:
-        expanded = []
-        for trajectory in trajectories:
-            values = []
-            for row in trajectory[field]:
-                if name in row:
-                    values.append(float(row[name]))
-                elif missing_is_zero:
-                    values.append(0.0)
-                else:
-                    raise ValueError(
-                        f"trajectory field {field!r} is missing required key {name!r}"
-                    )
-            expanded.append({field: values})
-        bands[name] = _scalar_band(expanded, field)
-    return bands
-
-
-def _maximum_field_length(trajectories, field) -> int:
-    lengths = [len(trajectory[field]) for trajectory in trajectories]
-    if not lengths or max(lengths) <= 0:
-        raise ValueError("trajectory summary requires at least one transition")
-    return max(lengths)
 
 
 def _finite_vector(name, values) -> list[float]:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from copy import deepcopy
-from numbers import Real
 from types import MappingProxyType
 from typing import Any
 
@@ -13,6 +12,7 @@ import numpy as np
 
 from aiogym.core.information import state_limit_rules
 
+from aiogym.core.model import resolve_parameters
 from aiogym.core.model import PhysicsModelBase
 
 
@@ -171,9 +171,6 @@ class CSTRModel(PhysicsModelBase):
         )
         return defaults
 
-    def action_slew_limits(self):
-        return None
-
     def observation_schema(self):
         error_rows = [
             {
@@ -279,7 +276,7 @@ class CSTRModel(PhysicsModelBase):
     def outputs(self, state):
         return [float(state[0]), float(state[1])]
 
-    def _steady_operating_point(self, reference, disturbances=None):
+    def steady_operating_point(self, reference, disturbances=None):
         target = np.asarray(reference, dtype=float).reshape(-1)
         if target.shape != (2,) or not np.isfinite(target).all():
             raise ValueError(
@@ -323,11 +320,11 @@ class CSTRModel(PhysicsModelBase):
         return {"state": state.tolist(), "action": action.tolist()}
 
     def tracking_steady_state_action(self, reference, disturbances=None):
-        operating_point = self._steady_operating_point(reference, disturbances)
+        operating_point = self.steady_operating_point(reference, disturbances)
         return None if operating_point is None else operating_point["action"]
 
     def tracking_steady_state_state(self, reference, disturbances=None):
-        operating_point = self._steady_operating_point(reference, disturbances)
+        operating_point = self.steady_operating_point(reference, disturbances)
         return None if operating_point is None else operating_point["state"]
 
     def measurement(self, state, disturbances=None):
@@ -404,27 +401,7 @@ class CSTRModel(PhysicsModelBase):
 
 
 def _resolved_parameters(defaults, overrides):
-    if overrides is None:
-        supplied = {}
-    elif not isinstance(overrides, Mapping):
-        raise TypeError("parameters must be a mapping or None")
-    else:
-        supplied = dict(overrides)
-    if any(not isinstance(name, str) for name in supplied):
-        raise TypeError("parameter keys must be strings")
-    unknown = sorted(set(supplied) - set(defaults))
-    if unknown:
-        raise ValueError(
-            f"unknown cstr parameters: {unknown}; available: {sorted(defaults)}"
-        )
-    resolved = deepcopy(defaults)
-    for name, value in supplied.items():
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f"CSTR parameter {name!r} must be numeric")
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError(f"CSTR parameter {name!r} must be finite")
-        resolved[name] = number
+    resolved = resolve_parameters(defaults, overrides, scenario="cstr")
     for name in (
         "maximum_dilution_rate",
         "feed_concentration",

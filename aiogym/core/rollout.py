@@ -1,7 +1,7 @@
 """The one episode loop shared by all workflows."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,8 +43,13 @@ def rollout(
     seed: int = 0,
     max_steps: int | None = None,
     policy_metadata: Mapping[str, Any] | None = None,
+    reset_options: dict | None = None,
+    on_transition: Callable[[Transition], None] | None = None,
 ) -> RolloutResult:
-    observation, reset_info = env.reset(seed=seed)
+    observation, reset_info = (
+        env.reset(seed=seed) if reset_options is None
+        else env.reset(seed=seed, options=reset_options)
+    )
     policy.reset(seed=0 if env.unwrapped.benchmark is not None else seed)
     if not isinstance(reset_info, Mapping):
         raise TypeError("environment reset info must be a mapping")
@@ -78,6 +83,8 @@ def rollout(
                 info=dict(next_info),
             )
         )
+        if on_transition is not None:
+            on_transition(rows[-1])
         observation = next_observation
         info = next_info
         if terminated or truncated:

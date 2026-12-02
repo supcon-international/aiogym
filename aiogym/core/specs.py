@@ -81,6 +81,18 @@ class EpisodeSpec:
             self, "disturbance_schedule", deep_freeze(disturbance_schedule)
         )
 
+    @classmethod
+    def from_dict(cls, record: Mapping[str, Any]) -> EpisodeSpec:
+        """Restore an episode record with JSON string keys on its schedules."""
+        values = dict(record)
+        for name in ("reference_schedule", "disturbance_schedule"):
+            if name in values:
+                values[name] = {
+                    int(step) if isinstance(step, str) else step: value
+                    for step, value in values[name].items()
+                }
+        return cls(**values)
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "initial_state": list(self.initial_state),

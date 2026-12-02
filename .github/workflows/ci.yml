@@ -12,25 +12,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  core:
+  test:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: python -m pip install -e ".[dev]"
-      - run: python -m compileall -q aiogym
-      - run: python -m ruff check aiogym tests
-      - run: python -m pytest -q
+      - run: python -m pip install -e ".[dev,rl]"
+      - run: python -m compileall -q -x '/(archive|legacy_scripts)/' aiogym experiments
+      - run: python -m ruff check --no-respect-gitignore --extend-exclude archive --extend-exclude legacy_scripts aiogym experiments tests
+      - run: python -m pytest -q -m "not slow"
       - name: Check committed changes for whitespace errors
         shell: bash
         run: |
@@ -42,6 +38,29 @@ jobs:
           else
             git show --check --format= HEAD
           fi
+
+  compatibility:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e ".[rl,test]"
+      - name: Import, environment, and training compatibility
+        run: >-
+          python -m pytest -q
+          tests/core/test_public_api.py::test_public_environment_and_controller_flow
+          tests/scenarios/test_scenarios.py::test_scenario_models_use_one_process_model_interface
+          tests/workflows/test_train.py::test_off_policy_training_saves_loads_and_predicts
+          tests/workflows/test_train.py::test_on_policy_training_completes
+          tests/workflows/test_behavior_cloning.py::test_behavior_cloning_supports_the_other_off_policy_actors
 
   package:
     runs-on: ubuntu-latest
@@ -72,15 +91,17 @@ jobs:
         run: |
           /tmp/aiogym-wheel-only/bin/python -m pip install "$GITHUB_WORKSPACE"/dist/*.whl
           /tmp/aiogym-wheel-only/bin/python -m pip check
-      - name: Wheel-only import, CLI, resources, and environment smoke
+      - name: Wheel-only import, resources, and environment smoke
         working-directory: /tmp
         run: |
           /tmp/aiogym-wheel-only/bin/python -c "import sys, aiogym; from importlib.metadata import version; assert version('aiogym') == aiogym.__version__; assert 'torch' not in sys.modules; assert 'stable_baselines3' not in sys.modules; print(aiogym.__version__)"
-          /tmp/aiogym-wheel-only/bin/aiogym list scenarios
-          /tmp/aiogym-wheel-only/bin/aiogym list rewards --scenario three_tank
           /tmp/aiogym-wheel-only/bin/python - <<'PY'
           import numpy as np
           import aiogym
+
+          assert "three_tank" in aiogym.list_scenarios()
+          assert "regulation" in aiogym.list_rewards("three_tank")
+          assert len(aiogym.list_actions("experimental/cascade")) == 7
 
           env = aiogym.make_env(
               "quadruple",
@@ -114,13 +135,16 @@ jobs:
         run: |
           /tmp/aiogym-sdist-only/bin/python -m pip install "$GITHUB_WORKSPACE"/dist/*.tar.gz
           /tmp/aiogym-sdist-only/bin/python -m pip check
-      - name: Sdist-only import, CLI, and environment smoke
+      - name: Sdist-only import, resources, and environment smoke
         working-directory: /tmp
         run: |
           /tmp/aiogym-sdist-only/bin/python -c "import aiogym; from importlib.metadata import version; assert version('aiogym') == aiogym.__version__; print(aiogym.__version__)"
-          /tmp/aiogym-sdist-only/bin/aiogym list scenarios
           /tmp/aiogym-sdist-only/bin/python - <<'PY'
           import aiogym
+
+          assert "three_tank" in aiogym.list_scenarios()
+          assert "regulation" in aiogym.list_rewards("three_tank")
+          assert len(aiogym.list_actions("experimental/cascade")) == 7
 
           env = aiogym.make_env(
               "three_tank",
@@ -140,25 +164,3 @@ jobs:
           name: aiogym-distributions
           path: dist/*
           if-no-files-found: error
-
-  rl-smoke:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: python -m pip install -e ".[rl,test]"
-      - name: Supported algorithms, behavior cloning, RLPD, and end-to-end workflow smoke
-        run: >-
-          python -m pytest -q
-          tests/workflows/test_train.py
-          tests/workflows/test_behavior_cloning.py
-          tests/workflows/test_rlpd.py
-          tests/e2e/test_workflow_paths.py

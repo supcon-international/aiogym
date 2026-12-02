@@ -6,6 +6,7 @@ import zipfile
 
 import numpy as np
 import pytest
+from gymnasium.wrappers import TimeLimit
 
 import aiogym
 from aiogym.rl.algorithms import get_algorithm
@@ -71,7 +72,6 @@ def test_rlpd_samples_configured_offline_ratio(
         reader = load_training_dataset(dataset_path, env=env)
         backend = get_algorithm("rlpd")
         kwargs = backend.effective_kwargs(
-            steps=1,
             values={
                 **SMALL_RLPD,
                 "batch_size": batch_size,
@@ -101,9 +101,33 @@ def test_rlpd_samples_configured_offline_ratio(
 
 def test_rlpd_defaults_match_reference_runner():
     backend = get_algorithm("rlpd")
-    kwargs = backend.effective_kwargs(steps=1, values={})
+    kwargs = backend.effective_kwargs(values={})
     assert kwargs["learning_starts"] == 10_000
     assert kwargs["offline_ratio"] == 0.5
+
+
+def test_rlpd_resets_skip_validation_seeds_during_training_and_continuation(tmp_path, monkeypatch):
+    backend = get_algorithm("rlpd")
+    with aiogym.make_env("heater", randomize=True) as env:
+        dataset = tmp_path / "dataset"
+        aiogym.collect(env=env, policy="hold", max_steps=2, output=dataset)
+        reader = load_training_dataset(dataset, env=env)
+        training = TimeLimit(env, max_episode_steps=1)
+        model = backend.create(env=training, seed=999, algorithm_kwargs=backend.effective_kwargs(values=SMALL_RLPD))
+        resets = []
+        reset = training.reset
+
+        def record_case(*, seed):
+            resets.append(seed)
+            return reset(seed=seed)
+
+        monkeypatch.setattr(training, "reset", record_case)
+        backend.learn(model, steps=2, dataset=reader, on_step=lambda _: None)
+        assert resets[:2] == [999, 1_020]
+        resets.clear()
+        backend.learn(model, steps=1, dataset=reader, on_step=lambda _: None)
+        assert resets[0] == 1_021
+        assert set(resets).isdisjoint(range(1_000, 1_020))
 
 
 def test_rlpd_uses_complete_workflow_and_standard_checkpoint(tmp_path):
@@ -176,14 +200,6 @@ def test_rlpd_training_continues_full_training_state(tmp_path):
             max_steps=4,
             output=dataset_path,
         )
-        # Legacy data remains usable and gains a digest in new checkpoints.
-        metadata_path = dataset_path / "metadata.json"
-        metadata = json.loads(metadata_path.read_text())
-        metadata["schema_version"] = "aiogym.dataset.v2"
-        metadata.pop("content_sha256")
-        for row in metadata["episodes"]:
-            row.pop("sha256")
-        metadata_path.write_text(json.dumps(metadata))
         first = aiogym.train(
             env=env,
             evaluate_every=None,
@@ -241,6 +257,12 @@ def test_rlpd_training_continues_full_training_state(tmp_path):
             arrays = dict(archive)
         arrays["reward"][0] -= 1
         np.savez_compressed(episode_path, **arrays)
+        from aiogym.workflows.dataset import _arrays_digest, _metadata_digest
+        metadata_path = dataset_path / "metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata["episodes"][0]["sha256"] = _arrays_digest(arrays)
+        metadata["content_sha256"] = _metadata_digest(metadata)
+        metadata_path.write_text(json.dumps(metadata))
         with pytest.raises(ValueError, match="Dataset content must match"):
             aiogym.train(
                 env=env, algorithm="rlpd", steps=1, evaluate_every=None,
@@ -304,4 +326,4 @@ def test_training_rejects_invalid_dataset_commands_before_output(tmp_path, algor
 def test_rlpd_validates_canonical_configuration(values, error):
     backend = get_algorithm("rlpd")
     with pytest.raises((TypeError, ValueError), match=error):
-        backend.effective_kwargs(steps=1, values=values)
+        backend.effective_kwargs(values=values)

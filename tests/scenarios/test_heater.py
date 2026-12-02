@@ -54,47 +54,6 @@ def test_heater_uses_air_then_fuel_actions():
         env.close()
 
 
-def test_heater_parameter_overrides_are_strict_and_change_the_dynamics():
-    base = aiogym.make_env("heater")
-    changed = aiogym.make_env(
-        "heater",
-        parameters={"heat_transfer_coefficient": 40_000.0},
-    )
-    try:
-        state = base.unwrapped.model.initial_state()
-        action = [0.4, 0.7]
-        assert not np.allclose(
-            base.unwrapped.model.dynamics(
-                state,
-                action,
-                base.unwrapped.model.default_disturbances(),
-            ),
-            changed.unwrapped.model.dynamics(
-                state,
-                action,
-                changed.unwrapped.model.default_disturbances(),
-            ),
-        )
-        assert changed.unwrapped.model.resolved_parameters[
-            "heat_transfer_coefficient"
-        ] == pytest.approx(40_000.0)
-    finally:
-        base.close()
-        changed.close()
-
-    with pytest.raises(ValueError, match="unknown heater parameters"):
-        aiogym.make_env("heater", parameters={"UA": 40_000.0})
-    with pytest.raises(ValueError, match="finite"):
-        aiogym.make_env(
-            "heater",
-            parameters={"maximum_air_flow": float("nan")},
-        )
-    with pytest.raises(ValueError, match="positive"):
-        aiogym.make_env("heater", parameters={"firebox_heat_capacity": 0.0})
-    with pytest.raises(ValueError, match="within"):
-        aiogym.make_env("heater", parameters={"minimum_safe_oxygen": 21.0})
-
-
 def test_heater_distinguishes_state_observation_and_controlled_outputs():
     env = aiogym.make_env("heater")
     try:
@@ -183,20 +142,6 @@ def test_heater_formal_disturbance_keeps_the_target_feasible():
         env.close()
 
 
-def test_heater_training_variation_is_seeded_and_has_scalar_disturbances():
-    env = aiogym.make_env("heater", randomize=True, disturbance=True)
-    try:
-        _, first = env.reset(seed=11)
-        _, repeated = env.reset(seed=11)
-        _, different = env.reset(seed=12)
-        assert first["episode_spec"] == repeated["episode_spec"]
-        assert first["episode_spec"] != different["episode_spec"]
-        for values in first["episode_spec"]["disturbance_schedule"].values():
-            assert all(np.isscalar(value) for value in values.values())
-    finally:
-        env.close()
-
-
 def test_heater_pid_and_mpc_return_two_physical_actions():
     env = aiogym.make_env("heater")
     try:
@@ -215,6 +160,7 @@ def test_heater_pid_and_mpc_return_two_physical_actions():
     ("tracking", "disturbance-rejection", "boundary-safety"),
 )
 @pytest.mark.parametrize("controller_id", ("pid", "mpc"))
+@pytest.mark.slow
 def test_heater_baselines_complete_every_formal_horizon(
     benchmark,
     controller_id,

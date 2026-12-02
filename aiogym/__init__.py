@@ -14,79 +14,59 @@ from .workflows import (
     plot_training_curve, train,
 )
 from .workflows._metadata import environment_metadata
-from .core import catalog as _catalog
-from .scenarios import BUILTIN_SCENARIOS as _builtin_scenarios
-
-_catalog.BUILTIN_SCENARIOS = _builtin_scenarios
-
-
-def list_scenarios():
-    from .core.catalog import list_scenarios as implementation
-
-    return implementation()
+from ._catalog import (
+    get_scenario as _get_scenario, list_scenarios, list_parameters,
+    list_variables as _list_variables,
+)
 
 
 def list_rewards(scenario: str | Scenario):
     from .core.information import reward_information
-    from .core.catalog import get_scenario
 
-    return reward_information(get_scenario(scenario))
+    return reward_information(_get_scenario(scenario))
 
 
 def list_benchmarks(scenario: str | Scenario):
     from .core.information import benchmark_information
-    from .core.catalog import get_scenario
 
-    return benchmark_information(get_scenario(scenario))
-
-
-def list_parameters(scenario: str | Scenario):
-    from .core.catalog import list_parameters as implementation
-
-    return implementation(scenario=scenario)
+    return benchmark_information(_get_scenario(scenario))
 
 
 def list_states(scenario: str | Scenario):
     """List physical state definitions, keyed by their canonical names."""
-    from .core.catalog import list_variables
 
-    return list_variables(scenario=scenario, category="state")
+    return _list_variables(scenario=scenario, category="state")
 
 
 def list_actions(scenario: str | Scenario):
     """List action definitions and physical interpretations."""
-    from .core.catalog import list_variables
 
-    return list_variables(scenario=scenario, category="action")
+    return _list_variables(scenario=scenario, category="action")
 
 
 def list_observations(scenario: str | Scenario):
     """List observation definitions, sources and normalization rules."""
-    from .core.catalog import list_variables
 
-    return list_variables(scenario=scenario, category="observation")
+    return _list_variables(scenario=scenario, category="observation")
 
 
 def list_outputs(scenario: str | Scenario):
     """List controlled output definitions."""
-    from .core.catalog import list_variables
 
-    return list_variables(scenario=scenario, category="output")
+    return _list_variables(scenario=scenario, category="output")
 
 
 def list_safety_rules(scenario: str | Scenario):
     """List documented safety conditions and effects; None means not provided."""
-    from .core.io import jsonable
-    from .core.catalog import get_scenario
+    from .core.information import safety_information
 
-    model = get_scenario(scenario).make_model(None)
-    method = getattr(model, "safety_metadata", None)
-    return None if method is None else jsonable(method())
+    model = _get_scenario(scenario).make_model(None)
+    return safety_information(model)
 
 
-def list_info(scenario: str | Scenario, *, parameters=None, reward=None, benchmark=None):
+def list_info(scenario: str | Scenario, *, parameters=None, reward=None, benchmark=None, control=None):
     """List a complete configuration template without resetting or running an episode."""
-    env = make_env(scenario, parameters=parameters, reward=reward, benchmark=benchmark)
+    env = make_env(scenario, parameters=parameters, reward=reward, benchmark=benchmark, control=control)
     try:
         return env.describe()
     finally:
@@ -107,24 +87,28 @@ def make_env(
     noise=False,
     delay=False,
     fault=False,
+    control=None,
+    continuing=False,
+    case=None,
 ):
-    """Create an environment from a built-in name or a Scenario definition."""
+    """Create a scenario environment using its default control mode unless specified."""
     from .core.env import make_env as implementation
 
-    return implementation(
-        scenario,
-        reward=reward,
-        parameters=parameters,
-        initial_state=initial_state,
-        benchmark=benchmark,
-        randomize=randomize,
-        boundary_probability=boundary_probability,
-        disturbance=disturbance,
-        disturbance_schedule=disturbance_schedule,
-        noise=noise,
-        delay=delay,
-        fault=fault,
-    )
+    definition = _get_scenario(scenario)
+    options = dict(reward=reward, parameters=parameters, initial_state=initial_state,
+                   benchmark=benchmark, randomize=randomize, boundary_probability=boundary_probability,
+                   disturbance=disturbance, disturbance_schedule=disturbance_schedule,
+                   noise=noise, delay=delay, fault=fault, continuing=continuing)
+    if definition.make_environment is not None:
+        return definition.make_environment(definition, case=case, control=control, **options)
+    if case is not None:
+        raise ValueError(f"{definition.id} does not accept a historical case")
+    control = "direct" if control is None else control
+    if control not in {"direct", "setpoint"}:
+        raise ValueError("control must be 'direct' or 'setpoint'")
+    if control == "setpoint":
+        from .core.setpoint import make_setpoint_env as implementation
+    return implementation(definition, **options)
 
 
 __all__ = [

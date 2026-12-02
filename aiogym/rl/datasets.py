@@ -12,12 +12,11 @@ def load_training_dataset(dataset: str | Path, *, env):
     """Load and validate one immutable episode snapshot for training."""
 
     from aiogym.workflows._metadata import validate_environment_compatibility
-    from aiogym.workflows.dataset import DATASET_SCHEMA_VERSION, DatasetReader
+    from aiogym.workflows.dataset import DatasetReader
 
     reader = DatasetReader(dataset, cache_episodes=True)
     validate_environment_compatibility(
         reader.metadata["environment"], env, artifact="training dataset",
-        allow_legacy=reader.metadata["schema_version"] != DATASET_SCHEMA_VERSION,
     )
     if len(reader) == 0:
         raise ValueError("training dataset must contain at least one episode")

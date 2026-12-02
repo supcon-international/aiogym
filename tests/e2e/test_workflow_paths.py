@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import aiogym
+from experiments.cascade.scenario import SCENARIO as CASCADE
 
 
 pytest.importorskip("stable_baselines3")
@@ -16,7 +17,7 @@ SMALL_POLICY = {"policy_kwargs": {"net_arch": [8, 8]}}
 @pytest.mark.parametrize(
     ("scenario", "reward"),
     [
-        ("cascade", "regulation"),
+        (CASCADE, "regulation"),
         ("crystallization", "batch-quality"),
         ("cstr", "regulation"),
         ("extraction", "regulation"),
@@ -32,6 +33,7 @@ def test_data_train_load_evaluate_and_compare_pipeline(
     reward,
 ):
     env = aiogym.make_env(scenario, reward=reward)
+    scenario_id = env.unwrapped.scenario.id
     try:
         pid = aiogym.make_controller("pid", env=env)
         mpc = aiogym.make_controller("mpc", env=env)
@@ -41,7 +43,7 @@ def test_data_train_load_evaluate_and_compare_pipeline(
             episodes=1,
             seed=3,
             max_steps=2,
-            output=tmp_path / scenario / "dataset",
+            output=tmp_path / scenario_id / "dataset",
         )
         trained = aiogym.train(
             env=env,
@@ -53,7 +55,7 @@ def test_data_train_load_evaluate_and_compare_pipeline(
             dataset=collected["path"],
             behavior_cloning_epochs=1,
             behavior_cloning_batch_size=2,
-            output=tmp_path / scenario / "train",
+            output=tmp_path / scenario_id / "train",
         )
         learned = aiogym.load_policy(
             trained["checkpoint"],
@@ -70,7 +72,7 @@ def test_data_train_load_evaluate_and_compare_pipeline(
             policies={"pid": pid, "mpc": mpc, "sac": learned},
             seeds=(7, 8),
             max_steps=2,
-            output=tmp_path / scenario / "comparison",
+            output=tmp_path / scenario_id / "comparison",
         )
     finally:
         env.close()
@@ -85,7 +87,7 @@ def test_data_train_load_evaluate_and_compare_pipeline(
     assert comparison["seeds"] == [7, 8]
     assert comparison["evaluations"]["sac"]["aggregate"] == single["aggregate"]
     assert (
-        tmp_path / scenario / "comparison" / "trajectories.npz"
+        tmp_path / scenario_id / "comparison" / "trajectories.npz"
     ).is_file()
     assert set(comparison["ordering"]) == {"pid", "mpc", "sac"}
     assert np.isfinite(

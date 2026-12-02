@@ -1,0 +1,12 @@
+{
+  "kind": "cross_scene_generalization",
+  "train": [
+    {"scenario": "heater", "benchmark": "tracking", "seeds": [21]}
+  ],
+  "development": [
+    {"scenario": "hvac", "benchmark": "tracking", "seeds": [22]}
+  ],
+  "test": [
+    {"scenario": "cstr", "benchmark": "tracking", "seeds": [23]}
+  ]
+}

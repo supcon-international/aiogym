@@ -37,3 +37,21 @@ __MACOSX/
 # Editor / tooling
 .claude/
 .vscode/
+
+# Local workspaces and unpublished experiments
+/website/
+/.env.*
+!/\.env.example
+/experiments/*
+!/experiments/__init__.py
+!/experiments/cascade/
+/experiments/cascade/*
+!/experiments/cascade/scenario/
+!/experiments/cascade/cascade-sac-nstep5.json
+/docs/experimental/*
+!/docs/experimental/cascade.md
+/tests/experimental/*
+!/tests/experimental/golden/
+!/tests/experimental/test_cascade.py
+!/tests/experimental/test_setpoint.py
+!/tests/experimental/test_environment_api.py

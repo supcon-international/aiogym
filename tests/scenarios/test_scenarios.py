@@ -12,11 +12,11 @@ from aiogym import (
     list_scenarios,
 )
 from aiogym.core.contracts import ProcessModel
+from experiments.cascade.scenario import SCENARIO as CASCADE
 
 
 def test_builtin_scenarios_are_listed():
     assert set(list_scenarios()) == {
-        "cascade",
         "cstr",
         "crystallization",
         "extraction",
@@ -25,58 +25,13 @@ def test_builtin_scenarios_are_listed():
         "quadruple",
         "three_tank",
     }
-    assert set(list_rewards("cstr")) == {"regulation"}
-    assert set(list_rewards("cascade")) == {"regulation"}
-    assert set(list_rewards("crystallization")) == {"batch-quality"}
-    assert set(list_rewards("extraction")) == {"regulation"}
-    assert set(list_rewards("heater")) == {"regulation"}
-    assert set(list_rewards("hvac")) == {"regulation"}
-    assert set(list_rewards("three_tank")) == {"regulation"}
-    assert set(list_rewards("quadruple")) == {"regulation"}
-    assert set(list_benchmarks("three_tank")) == {
-        "tracking",
-        "disturbance-rejection",
-        "boundary-safety",
-    }
-    assert set(list_benchmarks("cascade")) == {
-        "tracking",
-        "disturbance-rejection",
-        "boundary-safety",
-    }
-    assert set(list_benchmarks("quadruple")) == {
-        "tracking",
-        "disturbance-rejection",
-        "boundary-safety",
-    }
-    assert set(list_benchmarks("hvac")) == {
-        "tracking",
-        "disturbance-rejection",
-        "boundary-safety",
-    }
-    assert set(list_benchmarks("cstr")) == {
-        "tracking",
-        "disturbance-rejection",
-        "boundary-safety",
-    }
-    assert set(list_benchmarks("crystallization")) == {
-        "tracking",
-        "disturbance-rejection",
-        "boundary-safety",
-    }
-    assert set(list_benchmarks("extraction")) == {
-        "tracking",
-        "disturbance-rejection",
-        "boundary-safety",
-    }
-    assert set(list_benchmarks("heater")) == {
-        "tracking",
-        "disturbance-rejection",
-        "boundary-safety",
-    }
+    for scenario in list_scenarios():
+        assert set(list_rewards(scenario)) == ({"batch-quality"} if scenario == "crystallization" else {"regulation"})
+        assert set(list_benchmarks(scenario)) == {"tracking", "disturbance-rejection", "boundary-safety"}
 
 
-@pytest.mark.parametrize("scenario", list_scenarios())
-def test_builtin_models_use_one_process_model_interface(scenario):
+@pytest.mark.parametrize("scenario", (*list_scenarios(), pytest.param(CASCADE, id="cascade")))
+def test_scenario_models_use_one_process_model_interface(scenario):
     env = make_env(scenario)
     try:
         model = env.unwrapped.model
@@ -98,9 +53,9 @@ def test_builtin_models_use_one_process_model_interface(scenario):
         env.close()
 
 
-@pytest.mark.parametrize("scenario", list_scenarios())
+@pytest.mark.parametrize("scenario", (*list_scenarios(), pytest.param(CASCADE, id="cascade")))
 def test_randomized_validation_cases_are_fixed_by_seed_for_every_scenario(scenario):
-    env = make_env(scenario, randomize=True)
+    env = make_env(scenario, randomize=True, disturbance=True)
     try:
         _, first = env.reset(seed=1_000)
         _, repeated = env.reset(seed=1_000)
@@ -110,12 +65,14 @@ def test_randomized_validation_cases_are_fixed_by_seed_for_every_scenario(scenar
 
     assert first["episode_spec"] == repeated["episode_spec"]
     assert first["episode_spec"] != different["episode_spec"]
+    assert all(np.isscalar(value) for row in first["episode_spec"]["disturbance_schedule"].values()
+               for value in row.values())
 
 
 @pytest.mark.parametrize(
     ("scenario", "expected_observation", "expected_action"),
     [
-        ("cascade", (16,), (7,)),
+        (CASCADE, (16,), (7,)),
         ("cstr", (6,), (2,)),
         ("crystallization", (8,), (1,)),
         ("extraction", (11,), (2,)),
@@ -143,7 +100,7 @@ def test_all_benchmarks_keep_one_scenario_interface(
             env.close()
 
 
-@pytest.mark.parametrize("scenario", list_scenarios())
+@pytest.mark.parametrize("scenario", (*list_scenarios(), pytest.param(CASCADE, id="cascade")))
 @pytest.mark.parametrize(
     "benchmark",
     ("tracking", "disturbance-rejection", "boundary-safety"),
@@ -171,7 +128,7 @@ def test_every_formal_benchmark_resolves_twenty_distinct_reproducible_cases(
 @pytest.mark.parametrize(
     ("scenario", "horizon"),
     (
-        ("cascade", 2100),
+        (CASCADE, 2100),
         ("crystallization", 50),
         ("cstr", 225),
         ("extraction", 100),
@@ -198,8 +155,8 @@ def test_tracking_benchmarks_start_one_target_at_reset(scenario, horizon):
 @pytest.mark.parametrize(
     ("scenario", "benchmark", "horizon"),
     (
-        ("cascade", "disturbance-rejection", 1000),
-        ("cascade", "boundary-safety", 600),
+        (CASCADE, "disturbance-rejection", 1000),
+        (CASCADE, "boundary-safety", 600),
         ("crystallization", "disturbance-rejection", 100),
         ("crystallization", "boundary-safety", 100),
         ("cstr", "disturbance-rejection", 400),
@@ -233,7 +190,7 @@ def test_safety_benchmark_horizons_and_events(scenario, benchmark, horizon):
 
 @pytest.mark.parametrize(
     "scenario",
-    ("cascade", "cstr", "extraction", "heater", "hvac", "quadruple", "three_tank"),
+    (CASCADE, "cstr", "extraction", "heater", "hvac", "quadruple", "three_tank"),
 )
 def test_continuous_boundary_cases_are_safe_nonsteady_prerun_states(scenario):
     env = make_env(scenario, benchmark="boundary-safety")
@@ -263,7 +220,7 @@ def test_continuous_boundary_cases_are_safe_nonsteady_prerun_states(scenario):
 @pytest.mark.parametrize(
     ("scenario", "horizon"),
     (
-        ("cascade", 600),
+        (CASCADE, 600),
         ("crystallization", 50),
         ("cstr", 225),
         ("extraction", 100),
@@ -295,7 +252,7 @@ def test_default_and_randomized_training_match_tracking_timing(scenario, horizon
 
 @pytest.mark.parametrize(
     "scenario",
-    ("cascade", "cstr", "extraction", "heater", "hvac", "quadruple", "three_tank"),
+    (CASCADE, "cstr", "extraction", "heater", "hvac", "quadruple", "three_tank"),
 )
 def test_continuous_boundary_probability_uses_reproducible_prerun_without_target_shift(
     scenario,
@@ -337,7 +294,7 @@ def test_crystallization_boundary_probability_records_batch_initialization():
     "scenario",
     (
         "crystallization",
-        "cascade",
+        CASCADE,
         "cstr",
         "extraction",
         "heater",
@@ -362,7 +319,7 @@ def test_training_disturbance_events_fit_unified_tracking_horizon(scenario):
 @pytest.mark.parametrize(
     ("scenario", "time_unit"),
     (
-        ("cascade", "s"),
+        (CASCADE, "s"),
         ("crystallization", "s"),
         ("cstr", "s"),
         ("extraction", "h"),
@@ -380,9 +337,9 @@ def test_scenario_models_declare_equation_time_unit(scenario, time_unit):
         env.close()
 
 
-@pytest.mark.parametrize("scenario", list_scenarios())
+@pytest.mark.parametrize("scenario", (*list_scenarios(), pytest.param(CASCADE, id="cascade")))
 def test_benchmarks_use_fixed_parameters_and_declared_reward(scenario):
-    from aiogym.core.catalog import get_scenario
+    from aiogym._catalog import get_scenario
 
     definition = get_scenario(scenario)
     expected_parameters = dict(definition.make_model(None).resolved_parameters)
@@ -409,13 +366,13 @@ def test_latest_formal_disturbances_leave_a_recovery_interval():
             return getattr(self.rng, name)
 
     # Exercise upper bounds, including rare event times absent from seeds 0--19.
-    for scenario in list_scenarios():
+    for scenario in (*list_scenarios(), CASCADE):
         env = make_env(scenario, benchmark="disturbance-rejection")
         try:
             episode = env.unwrapped.benchmark.episode_factory(env.unwrapped.model, LatestEventRng())
             end = max(episode.disturbance_schedule)
             assert end < episode.horizon - math.ceil(episode.horizon * 0.1), scenario
-            if scenario in {"cstr", "extraction", "quadruple"}:
+            if env.unwrapped.scenario.id in {"cstr", "extraction", "quadruple"}:
                 assert end <= int(episode.horizon * 0.8), scenario
         finally:
             env.close()
@@ -429,3 +386,51 @@ def test_latest_formal_disturbances_leave_a_recovery_interval():
             assert max(schedule) < horizon - math.ceil(horizon * 0.1), scenario
         finally:
             training_env.close()
+
+
+@pytest.mark.parametrize("scenario, parameters, state, action", [
+    ("cstr", {"maximum_dilution_rate": 0.03}, [0.2, 65.0], [0.7, 0.4]),
+    ("heater", {"heat_transfer_coefficient": 40_000.0}, None, [0.4, 0.7]),
+    ("hvac", {"maximum_zone_power": 2400.0}, [22.0, 22.0], [1.0, 1.0]),
+    ("extraction", {"mass_transfer_coefficient": 4.0}, None, [0.4, 0.5]),
+    ("quadruple", {"pump_gain": [3.0, 3.1]}, None, [0.8, 0.2]),
+    ("three_tank", {"pump_flow_max": 20.0 / 60000.0}, None, [0.5] * 4),
+])
+def test_parameter_overrides_change_physics_without_changing_interface(scenario, parameters, state, action):
+    with make_env(scenario) as base, make_env(scenario, parameters=parameters) as changed:
+        a, b = base.unwrapped.model, changed.unwrapped.model
+        assert changed.observation_space == base.observation_space
+        assert changed.action_space == base.action_space
+        state = a.initial_state() if state is None else state
+        assert not np.allclose(a.dynamics(state, action, a.default_disturbances()),
+                               b.dynamics(state, action, b.default_disturbances()))
+        for key, value in parameters.items():
+            assert b.resolved_parameters[key] == pytest.approx(value)
+        with pytest.raises(TypeError):
+            b.resolved_parameters["new"] = 1
+
+
+@pytest.mark.parametrize("scenario, parameters, message", [
+    ('cstr', {'maximum_dilution_rate': 0.0}, 'positive'),
+    ('heater', {'firebox_heat_capacity': 0.0}, 'positive'),
+    ('heater', {'minimum_safe_oxygen': 21.0}, 'within'),
+    ('hvac', {'maximum_zone_power': 0.0}, 'positive'),
+    ('extraction', {'gas_stage_volume': 0.0}, 'positive'),
+    ('extraction', {'maximum_liquid_flow': 5.0}, 'requires'),
+    ('quadruple', {'gamma': [1.2, 0.6]}, 'gamma'),
+    ('three_tank', {'height_max': [0.3, 0.3, 0.3]}, 'level parameters'),
+])
+def test_model_parameter_constraints(scenario, parameters, message):
+    with pytest.raises(ValueError, match=message):
+        make_env(scenario, parameters=parameters)
+
+
+@pytest.mark.parametrize("parameters, error, message", [
+    ({"unknown": 1}, ValueError, "unknown heater parameters"),
+    ({"maximum_air_flow": float("nan")}, ValueError, "finite"),
+    ({"maximum_air_flow": True}, TypeError, "numeric"),
+    ({1: 1}, TypeError, "keys must be strings"),
+])
+def test_numeric_parameter_boundary(parameters, error, message):
+    with pytest.raises(error, match=message):
+        make_env("heater", parameters=parameters)

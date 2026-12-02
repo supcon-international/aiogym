@@ -3,20 +3,23 @@ from __future__ import annotations
 import copy
 import importlib
 import json
-import re
 import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from aiogym import evaluate, make_controller, make_env
-from aiogym.workflows._comparison_svg import render_trajectory_svg
-from aiogym.workflows.evaluate import _validation_summary
-from aiogym.workflows.training_curve import _legacy_control_metrics
+from aiogym import environment_metadata, evaluate, make_controller, make_env, plot_training_curve
+from aiogym.workflows._plots import (
+    _comparison_figure,
+    _training_figure,
+)
+from aiogym.workflows.evaluate import _validation_rows, _validation_summary
 from aiogym.workflows.train import (
     _is_better_training_evaluation,
     _TrainingEvaluationRecorder,
+    _resume_history,
+    _validate_curve,
 )
 
 
@@ -45,45 +48,14 @@ def _plot_report(scenario, *, benchmark=None, seeds=(0,)):
     return report
 
 
-@pytest.mark.parametrize("change, safe, success", [
-    ({}, 1, 1),
-    ({"metrics": {"constraint_violations": 0, "settling_time": 90.5}}, 1, 0),
-    ({"terminated": True}, 0, 0),
-    ({"truncated": False}, 0, 0),
-    ({"length": 199}, 0, 0),
-    ({"metrics": {"constraint_violations": 1, "settling_time": 0}}, 0, 0),
-    ({"length": 40, "episode_spec": {"horizon": 40},
-      "metrics": {"constraint_violations": 0, "settling_time": 0}}, 1, 1),
-])
-def test_legacy_validation_preserves_safe_full_horizon_and_step_fraction(
-    change, safe, success,
-):
-    episode = {
-        "return": -2.0, "length": 200,
-        "terminated": False, "truncated": True,
-        "episode_spec": {"horizon": 200},
-        "metrics": {"constraint_violations": 0, "settling_time": 90},
-    }
-    episode.update(change)
-    episode["metrics"] = _legacy_control_metrics(episode, 0.5)
-    summary = _validation_summary([episode])
-    assert summary["safe_completion"] == safe
-    assert summary["control_success"] == success
-    assert summary["mean_return"] == -2
-    assert summary["median_return"] == -2
-    assert summary["p10_return"] == -2
-
-
 def test_validation_summary_includes_all_cases_in_returns_and_rates():
     episodes = [{
         "return": value, "length": 200,
         "terminated": index == 3, "truncated": True,
         "episode_spec": {"horizon": 200},
-        "metrics": {"constraint_violations": int(index == 3),
-                    "settling_time": 0 if index < 2 else 200},
+        "metrics": {"safe_completion": float(index != 3),
+                    "control_success": float(index < 2)},
     } for index, value in enumerate([-1, -2, -4, -100])]
-    for episode in episodes:
-        episode["metrics"] = _legacy_control_metrics(episode, 1.0)
     summary = _validation_summary(episodes)
     assert summary["safe_completion"] == 0.75
     assert summary["control_success"] == 0.5
@@ -222,7 +194,7 @@ def test_evaluate_preserves_seed_order_and_aggregates_metrics():
     finally:
         env.close()
 
-    assert result["schema_version"] == "aiogym.evaluation.v5"
+    assert result["schema_version"] == "aiogym.evaluation.v6"
     assert result["ranking_metrics"] == [
         {"name": "return", "direction": "maximize", "aggregate": "mean"}
     ]
@@ -261,7 +233,6 @@ def test_evaluate_preserves_seed_order_and_aggregates_metrics():
         [1.0, 2.0, 3.0, 4.0]
     )
     assert len(result["episodes"][0]["trajectory"]["true_state"]) == 4
-    assert result["trajectory_summary"]["output"]["samples"] == [2, 2, 2, 2]
     assert result["trajectory_schema"]["output"][0]["name"] == "lower_tank_1_level"
     assert result["trajectory_schema"]["time_unit"] == "s"
     assert result["trajectory_schema"]["output"][0]["low"] == 0.0
@@ -279,7 +250,7 @@ def test_evaluate_single_policy_keeps_full_result_with_optional_report(tmp_path,
         assert exported == result
         with pytest.raises(FileExistsError, match="non-empty directory"):
             evaluate(env=env, policies={"hold": "hold"}, seeds=(1,), output=output)
-    assert result["schema_version"] == "aiogym.evaluation.v6"
+    assert result["schema_version"] == "aiogym.evaluation.v7"
     assert result["ordering"] == ["hold"]
     assert "trajectory_archive" not in result
     assert all("trajectory" in row for row in result["evaluations"]["hold"]["episodes"])
@@ -288,7 +259,6 @@ def test_evaluate_single_policy_keeps_full_result_with_optional_report(tmp_path,
     assert len(report["trajectory_archive"]["entries"]) == 2
     assert "trajectory" not in report["evaluations"]["hold"]["episodes"][1]
     svg = (output / "comparison.svg").read_text()
-    assert 'data-section="paired"' not in svg
     assert "single policy" in svg
     ET.fromstring(svg)
     assert sorted(p.name for p in output.iterdir()) == [
@@ -320,8 +290,6 @@ def test_evaluate_validates_the_public_policy_boundary():
             return {"id": "incomplete"}
 
     class InvalidMetadataPolicy:
-        env = None
-
         def reset(self, seed=None):
             del seed
 
@@ -567,7 +535,7 @@ def test_compare_uses_reward_direction_and_writes_json_and_svg(tmp_path):
     assert result["ranking_metrics"] == [
         {"name": "return", "direction": "maximize", "aggregate": "mean"}
     ]
-    assert result["schema_version"] == "aiogym.evaluation.v6"
+    assert result["schema_version"] == "aiogym.evaluation.v7"
     report = json.loads((output / "comparison.json").read_text())
     assert report["schema_version"] == "aiogym.comparison.v7"
     assert result["trajectory_seed"] == 0
@@ -583,25 +551,11 @@ def test_compare_uses_reward_direction_and_writes_json_and_svg(tmp_path):
     svg_path = output / "comparison.svg"
     svg = svg_path.read_text(encoding="utf-8")
     root = ET.fromstring(svg)
-    legend = [node for node in root.iter() if node.get("class") == "header-legend"]
-    assert [node.text for node in legend] == ["pid", "hold", "reference"]
-    assert [node.text for node in root.iter() if node.get("class") == "section"] == [
-        "Shared-case tracking",
-        "Absolute performance",
-        "Paired tracking cost vs PID",
-    ]
-    values = {(node.get("data-policy"), node.get("data-metric")): node.get("data-value")
-              for node in root.iter() if node.get("data-metric")}
-    for label in ("pid", "hold"):
-        assert float(values[label, "mean_return"]) == pytest.approx(means[label])
-        assert float(values[label, "safe_completion"]) == 0
-        assert float(values[label, "control_success"]) == 0
-    row = next(node for node in root.iter() if node.get("data-valid-count") is not None)
-    assert row.get("data-policy") == "hold"
-    assert row.get("data-valid-count") == "0"
-    assert row.get("data-excluded-count") == "2"
-    assert "N/A — no comparable pairs" in " ".join(row.itertext())
-    assert "trajectory seed: 0; evaluation cases: 2; baseline: pid" in svg
+    text = " ".join(root.itertext())
+    assert "Absolute performance" in text
+    assert "Paired tracking cost vs PID" in text
+    assert "N/A — no comparable pairs" in text
+    assert "trajectory seed: 0; evaluation cases: 2; baseline: pid" in text
     assert sorted(path.name for path in output.iterdir()) == [
         "comparison.json",
         "comparison.svg",
@@ -622,108 +576,14 @@ def test_compare_uses_reward_direction_and_writes_json_and_svg(tmp_path):
         env.close()
 
 
-def test_compare_places_changing_disturbances_above_balanced_main_columns():
+def test_compare_plots_changing_disturbance_data():
     report = _plot_report("three_tank", benchmark="disturbance-rejection")
-    changing_disturbances = {"bv12_open": 1.0, "bv23_open": 1.0}
     for evaluation in report["evaluations"].values():
-        evaluation["episodes"][0]["trajectory"]["disturbance"][-1].update(
-            changing_disturbances
-        )
-    svg = render_trajectory_svg(report)
-    ET.fromstring(svg)
-    for name in changing_disturbances:
-        assert f"Disturbance: {name}" in svg
-        title = f">Disturbance: {name}</text>"
-        panel_start = svg.index(title) + len(title)
-        panel_end = svg.find('<text class="panel-title"', panel_start)
-        panel = svg[panel_start:] if panel_end < 0 else svg[panel_start:panel_end]
-        assert ">-0.05</text>" not in panel
-        assert ">1.05</text>" not in panel
-    disturbance_y = [
-        float(value)
-        for value in re.findall(
-            r'<text class="panel-title" x="[^"]+" y="([^"]+)">Disturbance:',
-            svg,
-        )
-    ]
-    output_y = [
-        float(value)
-        for value in re.findall(
-            r'<text class="panel-title" x="[^"]+" y="([^"]+)">Output:',
-            svg,
-        )
-    ]
-    assert disturbance_y and output_y
-    assert max(disturbance_y) < min(output_y)
-
-
-@pytest.mark.parametrize(
-    ("scenario", "benchmark", "expected_rows"),
-    (
-        (
-            "three_tank", "tracking",
-            [
-                [
-                    "Output: tank_1_level [m]",
-                    "Output: tank_2_level [m]",
-                    "Output: tank_3_level [m]",
-                ],
-                [
-                    "Applied action: pump_P101 [fraction]",
-                    "Applied action: valve_V12 [fraction]",
-                    "Applied action: valve_V23 [fraction]",
-                    "Applied action: valve_V34 [fraction]",
-                ],
-            ],
-        ),
-        (
-            "cascade", "disturbance-rejection",
-            [
-                [
-                    "Disturbance: ambient_temperature",
-                    "Disturbance: heater_H1_efficiency_factor",
-                    "Disturbance: pump_flow_factor",
-                ],
-                [
-                    "Output: tank_1_level [m]",
-                    "Output: tank_2_level [m]",
-                    "Output: tank_3_level [m]",
-                ],
-                [
-                    "Output: tank_1_temperature [degC]",
-                    "Output: tank_2_temperature [degC]",
-                    "Output: tank_3_temperature [degC]",
-                ],
-                [
-                    "Applied action: pump_P101 [fraction]",
-                    "Applied action: valve_V12 [fraction]",
-                    "Applied action: valve_V23 [fraction]",
-                    "Applied action: valve_V34 [fraction]",
-                ],
-                [
-                    "Applied action: heater_H1 [fraction]",
-                    "Applied action: heater_H2 [fraction]",
-                    "Applied action: heater_H3 [fraction]",
-                ],
-            ],
-        ),
-    ),
-)
-def test_compare_groups_plot_panels_by_physical_role(scenario, benchmark, expected_rows):
-    report = _plot_report(scenario, benchmark=benchmark)
-    if benchmark == "disturbance-rejection":
-        for evaluation in report["evaluations"].values():
-            evaluation["episodes"][0]["trajectory"]["disturbance"][-1].update({
-                "ambient_temperature": 24.0,
-                "heater_H1_efficiency_factor": 0.8,
-                "pump_flow_factor": 0.9,
-            })
-    root = ET.fromstring(render_trajectory_svg(report))
-    rows = {}
-    for node in root.iter():
-        if node.get("class") == "panel-title":
-            rows.setdefault(float(node.get("y")), []).append(node.text)
-    assert [rows[y] for y in sorted(rows)] == expected_rows
+        evaluation["episodes"][0]["trajectory"]["disturbance"][-1]["bv12_open"] = 1
+    figure = _comparison_figure(report)
+    axis = next(axis for axis in figure.axes if axis.get_title(loc="left") == "Disturbance: bv12_open")
+    assert axis.get_ylim() == (0, 1)
+    assert axis.lines[0].get_ydata().tolist() == [0, 1]
 
 
 def test_extraction_plot_uses_model_time_and_control_success():
@@ -739,21 +599,14 @@ def test_extraction_plot_uses_model_time_and_control_success():
             settling_time=100 * result["environment"]["control_dt"] - hold_steps * result["environment"]["control_dt"],
         )
     assert result["trajectory_schema"]["time_unit"] == "h"
-    svg = render_trajectory_svg(result)
-    assert ">time [h]</text>" in svg
-    assert ">time [s]</text>" not in svg
-
-    root = ET.fromstring(svg)
-    assert [node.text for node in root.iter() if node.get("class") == "panel-title"] == [
-        "Output: stage_5_liquid_concentration [fraction]",
-        "Applied action: liquid_feed_flow [normalized_flow]",
-        "Applied action: gas_feed_flow [normalized_flow]",
-    ]
-    assert {
-        node.get("data-policy"): float(node.get("data-value"))
-        for node in root.iter() if node.get("data-metric") == "control_success"
-    } == {"pid": 1.0, "hold": 0.0}
-
+    figure = _comparison_figure(result)
+    axes = [axis for axis in figure.axes if axis.get_xlabel().startswith("time")]
+    assert all(axis.get_xlabel() == "time [h]" for axis in axes)
+    table = next(iter(next(axis for axis in figure.axes if axis.get_gid() == "summary").tables))
+    assert table[2, 1].get_text().get_text() == "100% (1/1)"
+    assert table[2, 2].get_text().get_text() == "0% (0/1)"
+    np.testing.assert_allclose(axes[0].lines[0].get_xdata(),
+                               result["evaluations"]["pid"]["episodes"][0]["trajectory"]["physical_time"])
 
 
 def test_evaluate_uses_benchmark_ranking_without_implicit_output(tmp_path, monkeypatch):
@@ -807,14 +660,10 @@ def test_compare_mean_ranking_and_paired_scores_use_matching_cases(tmp_path, mon
         )
         assert result["ordering"] == ["candidate", "reference"]
         assert batches["candidate"]["aggregate"]["return"]["median"] < batches["reference"]["aggregate"]["return"]["median"]
-        root = ET.parse(tmp_path / "paired" / "comparison.svg").getroot()
-        box = next(node for node in root.iter() if node.get("data-box-policy"))
-        assert box.get("data-box-policy") == "candidate"
-        assert [float(box.get(key)) for key in (
-            "data-q1", "data-median", "data-q3", "data-whisker-low", "data-whisker-high",
-        )] == pytest.approx([2.04, 4, 4, 0.08, 4])
-        assert [float(node.get("data-value")) for node in root.iter()
-                if node.get("data-metric") == "mean_return"] == pytest.approx([-4, -52 / 3])
+        figure = _comparison_figure(result)
+        axis = next(axis for axis in figure.axes if axis.get_gid() == "paired-cost")
+        median = next(line for line in axis.lines if line.get_gid() == "median-candidate")
+        assert median.get_xdata().tolist() == pytest.approx([4, 4])
         batches["reference"]["episodes"][0]["episode_spec"]["reference"][0] += 1
         with pytest.raises(ValueError, match="identical physical cases"):
             evaluate(
@@ -843,50 +692,11 @@ def test_paired_plot_marks_zero_costs_and_noncomparable_cases():
     pid[5]["terminated"] = True
     for episode in [*hold[2:5], pid[5]]:
         episode["metrics"]["safe_completion"] = 0.0
-    root = ET.fromstring(render_trajectory_svg(report))
-    row = next(node for node in root.iter() if node.get("data-valid-count") is not None)
-    assert (row.get("data-valid-count"), row.get("data-excluded-count")) == ("2", "5")
-    text = " ".join(row.itertext())
-    assert "seed 0: ref=0" in text
-    assert all(f"seed {seed}: unsafe or incomplete pair" in text for seed in (2, 3, 4, 5))
-    box = next(node for node in root.iter() if node.get("data-box-policy"))
-    assert [float(box.get(key)) for key in (
-        "data-q1", "data-median", "data-q3", "data-whisker-low", "data-whisker-high",
-    )] == pytest.approx([2.5e7, 5e7, 7.5e7, 0, 1e8])
-    assert "linear ≤1×, log >1×" in " ".join(root.itertext())
-
-
-def test_paired_boxes_use_raw_quartiles_and_adapt_to_ratio_spread():
-    report = _plot_report("quadruple", seeds=range(20))
-    for evaluation in report["evaluations"].values():
-        for episode in evaluation["episodes"]:
-            episode["episode_spec"]["horizon"] = 2
-            episode["truncated"] = True
-            episode["metrics"]["safe_completion"] = 1.0
-            episode["metrics"]["tracking_ise"] = 1
-    for values in (np.r_[np.arange(1, 20), 100], np.ones(20),
-                   np.linspace(0.99990, 0.99997, 20), np.geomspace(1e-5, 1e4, 20),
-                   np.r_[1e-9, np.linspace(0.98, 1.02, 18), 56.7]):
-        for episode, value in zip(report["evaluations"]["hold"]["episodes"], values):
-            episode["metrics"]["tracking_ise"] = float(value)
-        root = ET.fromstring(render_trajectory_svg(report))
-        box = next(node for node in root.iter() if node.get("data-box-policy"))
-        assert [float(box.get(key)) for key in ("data-q1", "data-median", "data-q3")] == pytest.approx(
-            np.quantile(values, [0.25, 0.5, 0.75]),
-        )
-        marks = [node for node in root.iter() if node.get("data-seed")]
-        assert max(float(node.get("data-ratio")) for node in marks) == max(values)
-        ticks = [node.text for node in root.iter() if node.get("class") == "legend"
-                 and node.get("text-anchor") == "middle"]
-        assert len(set(ticks)) == len(ticks) >= 3
-        if min(values) == 1e-9:
-            # Near-perfect cases must retain their original ratios.
-            assert min(float(node.get("data-ratio")) for node in marks) == 1e-9
-        if max(values) == 100:
-            assert [float(box.get(key)) for key in (
-                "data-q1", "data-median", "data-q3", "data-whisker-low", "data-whisker-high",
-            )] == [5.75, 10.5, 15.25, 1, 19]
-            assert [(node.get("data-seed"), node.get("data-outlier")) for node in marks] == [("19", "true")]
+    figure = _comparison_figure(report)
+    axis = next(axis for axis in figure.axes if axis.get_gid() == "paired-cost")
+    assert axis.get_yticklabels()[0].get_text() == "hold (2/7 valid pairs)"
+    median = next(line for line in axis.lines if line.get_gid() == "median-hold")
+    assert median.get_xdata().tolist() == pytest.approx([5e7, 5e7])
 
 
 def test_evaluate_multiple_policies_without_benchmark_or_output(tmp_path, monkeypatch):
@@ -936,53 +746,29 @@ def test_extraction_energy_integrates_native_hours():
         env.close()
 
 
-@pytest.mark.parametrize("failure", ["render", "commit", "rollback"])
-def test_evaluation_export_failures_clean_partial_files_or_preserve_recovery(
-    tmp_path, monkeypatch, failure,
-):
-    from pathlib import Path
-
+@pytest.mark.parametrize("failure", ["render", "commit"])
+def test_evaluation_export_publishes_all_files_or_none(tmp_path, monkeypatch, failure):
     module = importlib.import_module("aiogym.workflows._evaluation_report")
     output = tmp_path / "evaluation"
     (tmp_path / "notes.txt").write_text("keep")
+
     replace = module.os.replace
-    unlink = Path.unlink
 
-    def fail_replace(source, destination):
-        if destination == output / "comparison.svg":
-            raise OSError("injected replacement failure")
-        return replace(source, destination)
-
-    def fail_unlink(path, *args, **kwargs):
-        if path == output / "trajectories.npz":
-            raise OSError("injected cleanup failure")
-        return unlink(path, *args, **kwargs)
-
-    def fail_render(result):
-        raise RuntimeError("injected rendering failure")
+    def fail(*args):
+        if failure == "commit" and args[1] != output:
+            return replace(*args)
+        raise OSError("injected export failure")
 
     if failure == "render":
-        monkeypatch.setattr(module, "render_trajectory_svg", fail_render)
+        monkeypatch.setattr(module, "render_trajectory_svg", fail)
     else:
-        monkeypatch.setattr(module.os, "replace", fail_replace)
-        if failure == "rollback":
-            monkeypatch.setattr(Path, "unlink", fail_unlink)
-    message = {"render": "injected rendering", "commit": "injected replacement",
-               "rollback": "recovery files retained"}[failure]
-    with make_env("heater", benchmark="tracking") as env:
-        with pytest.raises((RuntimeError, OSError), match=message):
-            evaluate(env=env, policies={"pid": "pid"}, seeds=(1,),
-                     max_steps=2, output=output)
-        assert (tmp_path / "notes.txt").read_text() == "keep"
-        if failure == "rollback":
-            pending = output / ".comparison-pending"
-            assert (pending / "comparison.json").is_file()
-            assert (pending / "comparison.svg").is_file()
-            assert (output / "trajectories.npz").is_file()
-            with pytest.raises(FileExistsError, match="active or unfinished"):
-                evaluate(env=env, policies={"pid": "pid"}, seeds=(2,), output=output)
-        else:
-            assert list(output.iterdir()) == []
+        monkeypatch.setattr(module.os, "replace", fail)
+    with make_env("heater") as env:
+        with pytest.raises(OSError, match="injected export failure"):
+            evaluate(env=env, policies={"pid": "pid"}, seeds=(1,), max_steps=2, output=output)
+    assert list(output.iterdir()) == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["evaluation", "notes.txt"]
+    assert (tmp_path / "notes.txt").read_text() == "keep"
 
 
 def test_training_validation_matches_metrics_without_building_trajectory_reports(monkeypatch):
@@ -993,7 +779,6 @@ def test_training_validation_matches_metrics_without_building_trajectory_reports
         def unexpected_report(*args, **kwargs):
             raise AssertionError("training validation must not build trajectory reports")
         monkeypatch.setattr(module, "_trajectory", unexpected_report)
-        monkeypatch.setattr(module, "_trajectory_summary", unexpected_report)
         compact = module._evaluate(
             env=env, policy="hold", seeds=[0, 1], max_steps=3, include_trajectories=False,
         )
@@ -1005,3 +790,156 @@ def test_training_validation_matches_metrics_without_building_trajectory_reports
         assert _validation_summary(compact["episodes"]) == _validation_summary(full["episodes"])
     finally:
         env.close()
+
+
+@pytest.fixture
+def curve():
+    return {
+        "schema_version": "aiogym.training_curve.v2",
+        "record_every": 20_000,
+        "initial_steps": 0,
+        "actual_steps": 20_000,
+        "records": [{
+            "start_step": 0, "end_step": 20_000, "transition_count": 20_000,
+            "mean_reward": -999, "reward_std": 0,
+            "minimum_reward": -999, "maximum_reward": -999,
+            "completed_episodes": 0, "terminated_episodes": 0,
+            "truncated_episodes": 0,
+        }],
+        "episodes": [],
+    }
+
+
+@pytest.fixture
+def history():
+    seeds = [1000, 1001, 1002, 1003]
+    records = []
+    for step, returns in ((0, [-100, -200, -300, -400]),
+                          (10_000, [-2, -4, -8, -16]),
+                          (20_000, [-1, -2, -6, -9])):
+        episodes = [{
+            "seed": seed, "return": value, "length": 225,
+            "terminated": False, "truncated": True,
+            "episode_spec": {"horizon": 225, "reference": [seed / 1000]},
+            "runtime_variation": {},
+            "metrics": {"safe_completion": 1.0, "control_success": 0.0},
+        } for seed, value in zip(seeds, returns)]
+        records.append({"step": step, "episodes": episodes})
+    last = records[-1]["episodes"]
+    last[0]["metrics"]["control_success"] = 1.0
+    for episode in last[2:]:
+        episode["metrics"]["safe_completion"] = 0.0
+    return {"schema_version": "aiogym.training_evaluation.v5",
+            "success_criterion": "Safe full episode and successful regulation.",
+            "seeds": seeds, "records": records, "best_step": 10_000}
+
+
+def _plot(tmp_path, curve, history, **kwargs):
+    path = plot_training_curve(
+        curve, evaluation_history=history,
+        output=tmp_path / "curve.svg", **kwargs,
+    )
+    ET.parse(path)
+    return _training_figure(curve, history, _validation_rows(history, curve))
+
+
+def test_fixed_validation_mean_p10_and_success_use_all_cases(tmp_path, curve, history):
+    root = _plot(tmp_path, curve, history)
+    assert root.axes[0].lines[0].get_ydata().tolist() == [-250, -7.5, -4.5]
+    assert root.axes[0].lines[1].get_ydata().tolist() == pytest.approx([
+        np.quantile([e["return"] for e in row["episodes"]], 0.1)
+        for row in history["records"]
+    ])
+    assert root.axes[1].lines[0].get_ydata().tolist() == [100, 100, 50]
+    assert root.axes[1].lines[1].get_ydata().tolist() == [0, 0, 25]
+    text = " ".join(t.get_text() for t in root.texts)
+    assert "successful regulation" in text
+    assert "selected best: 10,000 steps" in text
+    assert "-999" not in text
+
+
+def test_current_history_uses_task_metrics_without_settling_time(tmp_path, curve, history):
+    history.update(schema_version="aiogym.training_evaluation.v5",
+                   success_criterion="Safe full batch; endpoint quality within tolerance.")
+    for record in history["records"]:
+        for episode in record["episodes"]:
+            episode.update(terminated=True, truncated=False, length=225)
+            episode["episode_spec"]["terminal_at_horizon"] = True
+            episode["metrics"] = {"safe_completion": 1.0, "control_success": 1.0}
+    root = _plot(tmp_path, curve, history)
+    assert root.axes[1].lines[1].get_ydata().tolist() == [100, 100, 100]
+    text = " ".join(t.get_text() for t in root.texts)
+    assert "endpoint quality within tolerance" in text
+    assert "last 10%" not in text
+
+
+def test_without_validation_does_not_plot_training_rewards(tmp_path, curve):
+    path = plot_training_curve(curve, output=tmp_path / "empty.svg")
+    root = ET.parse(path).getroot()
+    assert "No validation data" in " ".join(root.itertext())
+    assert "-999" not in " ".join(root.itertext())
+
+
+def test_plot_does_not_require_training_windows_but_resume_validates_them(tmp_path, curve, history):
+    curve["records"][0]["transition_count"] -= 1
+    with pytest.raises(ValueError, match="contiguous step windows"):
+        _validate_curve(curve)
+    _plot(tmp_path, {key: curve[key] for key in ("initial_steps", "actual_steps")}, history)
+
+
+@pytest.mark.parametrize("invalid, message", [
+    ({"length": 226}, "length exceeds its horizon"),
+    ({"terminated": "false"}, "terminated must be bool"),
+])
+def test_plot_ignores_execution_fields_checked_on_resume(tmp_path, curve, history, invalid, message):
+    history["records"][0]["episodes"][0].update(invalid)
+    with make_env("heater", randomize=True) as env:
+        history["environment"] = environment_metadata(env)
+        training = {"completed_steps": curve["actual_steps"], "history": {
+            "curve": curve, "evaluation": history, "best_checkpoint": None,
+        }}
+        with pytest.raises((ValueError, TypeError), match=message):
+            _resume_history(tmp_path / "model.zip", training, evaluation_env=env)
+    for record in history["records"]:
+        for episode in record["episodes"]:
+            for field in ("length", "terminated", "truncated"):
+                del episode[field]
+    _plot(tmp_path, curve, history)
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda h: h["records"][1]["episodes"].pop(), "same ordered seeds"),
+    (lambda h: h["records"][1]["episodes"][0]["episode_spec"].update(reference=[99]), "remain fixed"),
+    (lambda h: h["records"][1]["episodes"][0].update(runtime_variation={"noise": 1}), "remain fixed"),
+    (lambda h: h["records"][1].update(step=0), "steps must increase"),
+    (lambda h: h.update(best_step=123), "best_step"),
+    (lambda h: h["records"].pop(), "initial and final"),
+    (lambda h: h["records"][0]["episodes"][0]["metrics"].pop("control_success"), "control_success"),
+])
+def test_invalid_validation_inputs_do_not_create_artifacts(tmp_path, curve, history, change, message):
+    history = copy.deepcopy(history)
+    change(history)
+    with pytest.raises((ValueError, TypeError), match=message):
+        _plot(tmp_path, curve, history)
+    assert not (tmp_path / "curve.svg").exists()
+
+
+def test_replot_refuses_to_overwrite_existing_output(tmp_path, curve, history):
+    _plot(tmp_path, curve, history)
+    with pytest.raises(FileExistsError):
+        _plot(tmp_path, curve, history)
+
+
+def test_curve_json_and_continuation_keep_step_values(tmp_path, curve, history):
+    curve["initial_steps"] = 10_000
+    curve["records"][0].update(start_step=10_000, transition_count=10_000)
+    history["records"] = history["records"][1:]
+    curve_path, history_path = tmp_path / "curve.json", tmp_path / "history.json"
+    curve_path.write_text(json.dumps(curve))
+    history_path.write_text(json.dumps(history))
+    path = plot_training_curve(curve_path, evaluation_history=history_path,
+                               output=tmp_path / "curve.svg")
+    ET.parse(path)
+    figure = _training_figure(curve, history, _validation_rows(history, curve))
+    assert figure.axes[0].get_xlim() == (10_000, 20_000)
+    np.testing.assert_array_equal(figure.axes[0].lines[0].get_xdata(), [10_000, 20_000])

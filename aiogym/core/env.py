@@ -12,8 +12,8 @@ import numpy as np
 
 from .contracts import ProcessModel, Scenario
 from .information import EnvironmentInformation
+from .io import jsonable
 from .model import apply_action_slew, integrate_process_state
-from .catalog import get_benchmark, get_reward, get_scenario
 from .specs import Benchmark, EpisodeSpec, Reward
 from .variations import (
     ActionChannelWrapper,
@@ -106,12 +106,14 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
         episode: EpisodeSpec,
         *,
         benchmark: Benchmark | None,
+        continuing: bool = False,
     ) -> None:
         super().__init__()
         self.model = model
         self.reward = reward
         self.scenario = scenario
         self.benchmark = benchmark
+        self.continuing = continuing
         self.control_dt = scenario.control_dt
         self.default_episode = validate_episode(model, episode)
         self.episode = self.default_episode
@@ -122,11 +124,21 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
         action_low, action_high = _bounds(model.action_schema())
         observation_low, observation_high = _bounds(model.observation_schema())
         self.action_space = gym.spaces.Box(action_low, action_high, dtype=np.float32)
+        limits = model.action_slew_limits()
+        if limits is not None:
+            limits = np.asarray(limits, dtype=float)
+            if (
+                limits.shape != self.action_space.shape
+                or not np.isfinite(limits).all()
+                or np.any(limits < 0.0)
+            ):
+                raise ValueError("model action slew limits must match actions")
         self.observation_space = gym.spaces.Box(
             observation_low, observation_high, dtype=np.float32
         )
         self._state = np.asarray(episode.initial_state, dtype=float)
         self._step_index = 0
+        self._reward_state = {}
         self._disturbance_overrides: dict[str, float] = {}
         self.disturbances: dict[str, float] = {}
         self._reference_state = np.asarray(episode.reference, dtype=float)
@@ -135,14 +147,10 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
         self._previous_applied_action = np.asarray(
             episode.initial_action, dtype=np.float32
         )
-        if (
-            self._previous_applied_action.shape != self.action_space.shape
-            or not self.action_space.contains(self._previous_applied_action)
-        ):
-            raise ValueError("episode initial_action must belong to action_space")
         self.episode_parameters: dict[str, Any] = {}
         self.runtime_config: dict[str, Any] = {}
         self.runtime_variation: dict[str, Any] = {}
+        self._needs_reset = False
 
     @property
     def state(self) -> np.ndarray:
@@ -159,8 +167,39 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
     def y_sp(self) -> np.ndarray:
         return self._reference_state.copy()
 
+    def set_parameters(self, parameters: Mapping[str, Any]) -> None:
+        """Merge validated parameters atomically; reset before stepping again."""
+        if self.benchmark is not None:
+            raise ValueError("set_parameters cannot override Benchmark parameters")
+        if not isinstance(parameters, Mapping):
+            raise TypeError("parameters must be a mapping")
+        config = self.runtime_config
+        schedule = config["disturbance_schedule"]
+        replacement = make_env(
+            self.scenario,
+            reward=self.reward.id,
+            parameters={**self.model.resolved_parameters, **parameters},
+            initial_state=config["initial_state"],
+            continuing=self.continuing,
+            disturbance_schedule=(
+                None if schedule is None else {
+                    int(step): values for step, values in schedule.items()
+                }
+            ),
+        )
+        if jsonable(replacement.policy_interface()) != jsonable(self.policy_interface()):
+            raise ValueError(
+                "set_parameters cannot change the observation/action interface; "
+                "create a new environment with make_env(parameters=...)"
+            )
+        _validate_disturbance_values(replacement.model, self._disturbance_overrides)
+        self.model = replacement.model
+        self.default_episode = replacement.default_episode
+        config["parameters"] = replacement.runtime_config["parameters"]
+        self._needs_reset = True
+
     def reset(self, *, seed: int | None = None, options: dict | None = None):
-        super().reset(seed=seed)
+        """Start an episode using the current model parameters."""
         supplied = {} if options is None else options
         if not isinstance(supplied, Mapping):
             raise TypeError("reset options must be a mapping")
@@ -169,22 +208,22 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
             raise ValueError(f"unknown reset options: {sorted(unknown)}")
         if self.benchmark is not None and supplied:
             raise ValueError("reset options cannot override a Benchmark episode")
+        super().reset(seed=seed)
         if self.benchmark is not None and seed is None:
             raise ValueError("Benchmark reset requires a case seed")
         if self.benchmark is not None:
-            resolved_episode = self.benchmark.make_episode(self.model, seed)
+            episode = validate_episode(
+                self.model, self.benchmark.make_episode(self.model, seed)
+            )
         elif "episode" in supplied:
-            resolved_episode = supplied["episode"]
+            episode = validate_episode(self.model, supplied["episode"])
         else:
-            resolved_episode = self.default_episode
-        episode = validate_episode(
-            self.model,
-            resolved_episode,
-        )
+            episode = self.default_episode
         self.episode = episode
         self.episode_steps = episode.horizon
         self._state = np.asarray(episode.initial_state, dtype=float)
         self._step_index = 0
+        self._reward_state = {}
         self.disturbances = {
             **dict(self.model.default_disturbances()),
             **dict(episode.disturbances),
@@ -219,9 +258,12 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
         )
         info["episode_spec"] = self.episode.as_dict()
         info["episode_parameters"] = dict(self.episode_parameters)
+        self._needs_reset = False
         return observation, info
 
     def _validate_action(self, action) -> np.ndarray:
+        if self._needs_reset:
+            raise RuntimeError("call reset() after set_parameters() before stepping")
         commanded = np.asarray(action, dtype=np.float32).reshape(-1)
         if commanded.shape != self.action_space.shape:
             raise ValueError(
@@ -255,7 +297,9 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
             "episode": self.episode,
             "model": self.model,
             "reward": self.reward,
+            "reward_state": self._reward_state,
             "control_dt": self.control_dt,
+            "continuing": self.continuing,
             "disturbances": transition_disturbance,
             "commanded_action": commanded.copy(),
             "applied_action": applied.copy(),
@@ -281,7 +325,7 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
             reward_terms["safety"] = -penalty
 
         self._step_index += 1
-        at_horizon = self._step_index >= self.episode_steps
+        at_horizon = not self.continuing and self._step_index >= self.episode_steps
         truncated = at_horizon and not self.episode.terminal_at_horizon
         terminated = terminated or (at_horizon and self.episode.terminal_at_horizon)
         if not (terminated or truncated):
@@ -301,12 +345,13 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
         return self._observation(), reward, terminated, truncated, info
 
     def set_disturbances(self, values: Mapping[str, float]) -> None:
+        """Update named disturbances for this run and subsequent resets."""
         if self.benchmark is not None:
             raise ValueError("set_disturbances cannot override a Benchmark episode")
         resolved = _validate_disturbance_values(self.model, values)
-        self._disturbance_overrides = resolved
+        self._disturbance_overrides.update(resolved)
         self.disturbances.update(resolved)
-        self.runtime_config["disturbance_overrides"] = dict(resolved)
+        self.runtime_config["disturbance_overrides"] = dict(self._disturbance_overrides)
 
     def _apply_action_slew(self, requested: np.ndarray) -> np.ndarray:
         return apply_action_slew(
@@ -438,7 +483,7 @@ class ProcessControlEnv(EnvironmentInformation, gym.Env):
 
 
 def make_env(
-    scenario: str | Scenario,
+    scenario: Scenario,
     *,
     reward: str | None = None,
     parameters: Mapping[str, Any] | None = None,
@@ -451,7 +496,12 @@ def make_env(
     noise: bool | float | Mapping[str, Any] = False,
     delay: bool | Mapping[str, Any] = False,
     fault: bool | Mapping[str, Any] = False,
+    continuing: bool = False,
 ) -> gym.Env:
+    if not isinstance(continuing, bool):
+        raise TypeError("continuing must be a boolean")
+    if continuing and benchmark is not None:
+        raise ValueError("continuing cannot be combined with a Benchmark")
     if not isinstance(randomize, bool):
         raise TypeError("randomize must be a boolean")
     if isinstance(boundary_probability, bool) or not isinstance(
@@ -481,7 +531,7 @@ def make_env(
         raise TypeError("initial_state must be a numeric sequence or None")
     if initial_state is not None and randomize:
         raise ValueError("initial_state cannot be combined with randomize=True")
-    definition = get_scenario(scenario)
+    definition = scenario
     if benchmark is not None and (reward is not None or parameters is not None):
         raise ValueError(
             "benchmark fixes model parameters and reward; "
@@ -491,15 +541,19 @@ def make_env(
         raise ValueError(
             "benchmark fixes the initial state; do not pass initial_state"
         )
-    resolved_benchmark = (
-        None if benchmark is None else get_benchmark(definition, benchmark)
-    )
+    try:
+        resolved_benchmark = None if benchmark is None else definition.benchmarks[benchmark]
+    except KeyError as error:
+        raise KeyError(f"unknown benchmark {benchmark!r} for scenario {definition.id!r}") from error
     reward_id = (
         resolved_benchmark.reward_id
         if resolved_benchmark is not None
         else definition.default_reward if reward is None else reward
     )
-    resolved_reward = get_reward(definition, reward_id)
+    try:
+        resolved_reward = definition.rewards[reward_id]
+    except KeyError as error:
+        raise KeyError(f"unknown reward {reward_id!r} for scenario {definition.id!r}") from error
     resolved_noise = resolve_noise_option(noise)
     resolved_delay = resolve_delay_option(delay)
     resolved_fault = resolve_fault_option(fault)
@@ -526,6 +580,8 @@ def make_env(
     )
     if not isinstance(episode, EpisodeSpec):
         raise TypeError("make_default_episode must return EpisodeSpec")
+    if continuing and episode.terminal_at_horizon:
+        raise ValueError("continuing is not supported for a finite batch task")
     if initial_state is not None:
         try:
             supplied_initial_state = tuple(initial_state)
@@ -542,6 +598,7 @@ def make_env(
         definition,
         episode,
         benchmark=resolved_benchmark,
+        continuing=continuing,
     )
     base.runtime_config = {
         "scenario": definition.id,
@@ -566,6 +623,7 @@ def make_env(
         "delay": resolved_delay,
         "fault": resolved_fault,
         "control_dt": definition.control_dt,
+        **({"continuing": True} if continuing else {}),
     }
     env: gym.Env = base
     if randomize or disturbance:

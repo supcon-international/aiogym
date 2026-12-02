@@ -33,7 +33,7 @@ flowchart LR
 | Model units | Hydraulic `m`, `m^2`, `m^3/s`; pump energy estimate in W |
 
 Bypasses run parallel to V12/V23/V34; outlet meters measure the valve branches
-only. Overflow returns to the reservoir. Use [Cascade](cascade.md) for temperature control.
+only. Overflow returns to the reservoir. Use the [experimental Cascade](../experimental/cascade.md) for temperature control.
 
 <details>
 <summary>Bypass disturbance size</summary>
@@ -46,8 +46,6 @@ Policies infer bypasses from level/flow imbalance, without observing switch posi
 </details>
 
 ## Default task
-
-The ordinary fixed episode uses the resolved tracking seed-0 case, without a benchmark label.
 
 | Setting | Value |
 |---|---|
@@ -78,14 +76,12 @@ Holding a steady circulation action adds no movement cost.
 | Move / steady weights | — | `5` / `0.5` per actuator |
 | Inputs | Same 10 observations as learned policies | Same 10 observations; no hidden bypass positions or schedule preview |
 
-Pump/valve capacity factors exist in the model but are not scheduled by the bypass benchmark.
-
 ## Training variation
 
 | Option                   | Sampling                                                                                                                                                |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `randomize=True`         | Interior equilibrium → sampled target; 600 steps                                                                                                        |
-| Interior envelope        | Levels `0.125–0.4 m`, flow `3–8 L/min`; each level moves ≥ `0.05 m`, no extra move cap                                                                  |
+| Interior envelope        | Levels `0.125–0.4 m`, flow `3–8 L/min`; each level moves ≥ `0.05 m`                                                                  |
 | `boundary_probability=p` | Fraction `p` starts with all levels at `80–92%` of hard maxima; independent feasible interior target                                                    |
 | `disturbance=True`       | Open bypasses at step `30–90`, close after 360 s; single/pair/triple probabilities `30%/40%/30%`                                                        |
 | Noise / delay / fault    | Independent [channel options](../user-guide.md#inspect-and-configure-an-environment); pump/valve capacity factors are not sampled by `disturbance=True` |
@@ -110,17 +106,22 @@ may accompany `randomize=True`, but not `disturbance=True` or a benchmark.
 
 ## Training settings
 
-Use the [training recipe](../user-guide.md#3-train-and-compare) with
-`scenario = "three_tank"` and these scenario settings, run from the repository root:
+Use these settings with the [training recipe](../user-guide.md#3-train-and-compare)
+for Three-tank SAC.
 
 ```python
-import json
-from pathlib import Path
-
+scenario = "three_tank"
+algorithm = "sac"
 training_steps = 240_000
-algorithm_settings = json.loads(
-    Path("aiogym/rl/configs/three-tank-sac-nstep10.json").read_text()
-)
+algorithm_settings = {
+    "batch_size": 256,
+    "buffer_size": 100_000,
+    "gamma": 0.9995,
+    "learning_rate": 3e-4,
+    "learning_starts": 5_000,
+    "n_steps": 10,
+    "policy_kwargs": {"net_arch": [256, 256]},
+}
 record_interval = 1_000
 validation_interval = 10_000
 ```
@@ -141,13 +142,12 @@ separate run paths. Every policy uses the direct four-action interface.
 |---|---|---|
 | `tracking` | Feasible equilibrium start → independently sampled three-level target | 600 s |
 | `disturbance-rejection` | Same seed's tracking case plus temporary bypass opening | 600 s |
-| `boundary-safety` | Legal pump/valve pre-run until one tank reaches `82–84.8%` of maximum | 600 s |
+| `boundary-safety` | Start with one tank around `82–84.8%` of the maximum level | 600 s |
 
 Ranking: **unsafe rate → mean cumulative return**. Seeds `0–19`; fixed `regulation`
 reward/default parameters. [Shared evaluation rules](../user-guide.md#metrics-and-ranking).
 
-<details>
-<summary>Case sampling and disturbance coverage</summary>
+### Test conditions
 
 | Setting | Range / rule |
 |---|---|
@@ -156,13 +156,7 @@ reward/default parameters. [Shared evaluation rules](../user-guide.md#metrics-an
 | Disturbance pairing | Same initial state/action, target, and flow as tracking seed; target active from reset |
 | Bypass event | Start `30–90`, duration 360 s; `150–210 s` of post-close tracking |
 | Mode probabilities | Single `30%`, simultaneous pair `40%`, all three `30%` |
-| Seeds `0–19` coverage | 6 single, 9 pair, 5 triple; includes every branch and every unordered pair |
-| Capacity factors | Unchanged |
-| Disturbance diagnostics | Full-episode tracking metrics; use saved schedules/trajectories for phase analysis. This benchmark omits `disturbance_iae`, `disturbance_ise`, and `recovery_time` |
-| Boundary construction | One of 3 legal pre-run patterns, last safe reachable state; not a boundary equilibrium |
-| Saved diagnostics | Resolved case, initial steady action, seed, schedule, trajectories |
-
-</details>
+| Disturbance diagnostics | Metrics cover the full episode; inspect trajectories to compare the disturbance and recovery phases |
 
 ## Parameters and model scope
 

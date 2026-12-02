@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from copy import deepcopy
-from numbers import Real
 from types import MappingProxyType
 from typing import Any
 
@@ -13,6 +12,7 @@ import numpy as np
 
 from aiogym.core.information import state_limit_rules
 
+from aiogym.core.model import resolve_parameters
 from aiogym.core.model import PhysicsModelBase
 
 
@@ -125,9 +125,6 @@ class HVACModel(PhysicsModelBase):
         defaults = dict(super().default_disturbances())
         defaults["outdoor_temperature"] = float(self.p["outdoor_temperature"])
         return defaults
-
-    def action_slew_limits(self):
-        return None
 
     def initial_state(self):
         return list(self.default_setpoint_vector())
@@ -295,27 +292,7 @@ class HVACModel(PhysicsModelBase):
 
 
 def _resolved_parameters(defaults, overrides):
-    if overrides is None:
-        supplied = {}
-    elif not isinstance(overrides, Mapping):
-        raise TypeError("parameters must be a mapping or None")
-    else:
-        supplied = dict(overrides)
-    if any(not isinstance(name, str) for name in supplied):
-        raise TypeError("parameter keys must be strings")
-    unknown = sorted(set(supplied) - set(defaults))
-    if unknown:
-        raise ValueError(
-            f"unknown hvac parameters: {unknown}; available: {sorted(defaults)}"
-        )
-    resolved = deepcopy(defaults)
-    for name, value in supplied.items():
-        if isinstance(value, bool) or not isinstance(value, Real):
-            raise TypeError(f"HVAC parameter {name!r} must be numeric")
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError(f"HVAC parameter {name!r} must be finite")
-        resolved[name] = number
+    resolved = resolve_parameters(defaults, overrides, scenario="hvac")
     for name in ("zone_thermal_capacity", "maximum_zone_power"):
         if resolved[name] <= 0.0:
             raise ValueError(f"HVAC parameter {name!r} must be positive")

@@ -3,13 +3,42 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from numbers import Real
 from functools import cached_property
 
 import numpy as np
 
 
-# Volumetric heat capacity of liquid water, J/(m3*K).
-RHO_CP = 4_186_000.0
+def resolve_parameters(defaults, overrides, *, scenario):
+    """Merge numeric model parameters; physical limits belong to each model."""
+    supplied = {} if overrides is None else overrides
+    if not isinstance(supplied, Mapping):
+        raise TypeError("parameters must be a mapping or None")
+    if any(not isinstance(name, str) for name in supplied):
+        raise TypeError("parameter keys must be strings")
+    unknown = sorted(set(supplied) - set(defaults))
+    if unknown:
+        raise ValueError(f"unknown {scenario} parameters: {unknown}; available: {sorted(defaults)}")
+    resolved = deepcopy(defaults)
+    for name, value in supplied.items():
+        vector = isinstance(defaults[name], list)
+        if vector:
+            if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+                raise TypeError(f"{scenario} parameter {name!r} must be a sequence")
+            if len(value) != len(defaults[name]):
+                raise ValueError(f"{scenario} parameter {name!r} must contain {len(defaults[name])} values")
+        numbers = []
+        for item in value if vector else [value]:
+            if isinstance(item, bool) or not isinstance(item, Real):
+                raise TypeError(f"{scenario} parameter {name!r} must be numeric")
+            number = float(item)
+            if not math.isfinite(number):
+                raise ValueError(f"{scenario} parameter {name!r} must be finite")
+            numbers.append(number)
+        resolved[name] = numbers if vector else numbers[0]
+    return resolved
 
 
 def apply_action_slew(model, previous_action, requested_action):
@@ -17,19 +46,10 @@ def apply_action_slew(model, previous_action, requested_action):
 
     previous = np.asarray(previous_action, dtype=float).reshape(-1)
     requested = np.asarray(requested_action, dtype=float).reshape(-1)
-    if previous.shape != requested.shape:
-        raise ValueError("previous and requested actions must have matching shapes")
     limits = model.action_slew_limits()
     if limits is None:
         return requested.copy()
-    maximum_step = np.asarray(limits, dtype=float).reshape(-1)
-    if (
-        maximum_step.shape != requested.shape
-        or not np.isfinite(maximum_step).all()
-        or np.any(maximum_step < 0.0)
-    ):
-        raise ValueError("model action slew limits must match actions")
-    return np.clip(requested, previous - maximum_step, previous + maximum_step)
+    return np.clip(requested, previous - limits, previous + limits)
 
 
 def integrate_process_state(
@@ -59,6 +79,7 @@ def integrate_process_state(
     if isinstance(model, PhysicsModelBase) and type(model).dynamics is PhysicsModelBase.dynamics:
         # Built-in numeric kernels consume the canonical action once per interval.
         applied = model.action_vector(applied)
+        disturbances = model._resolve_disturbances(disturbances)
         dynamics = lambda values: model._dynamics(values, applied, disturbances)
 
     def derivative(values):
@@ -187,6 +208,9 @@ class PhysicsModelBase:
     def action_dim(self):
         return len(self.action_names or self.action_bounds)
 
+    def action_slew_limits(self):
+        return None
+
     def _action_names(self):
         if self.action_names:
             return list(self.action_names)
@@ -205,6 +229,8 @@ class PhysicsModelBase:
             raise ValueError(
                 f"{self.scenario} expected {expected} action values, got {len(values)}"
             )
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError(f"{self.scenario} action values must be finite")
         return values
 
     def state_vector(self, x):
@@ -221,7 +247,7 @@ class PhysicsModelBase:
 
     def dynamics(self, x, u, disturbances=None):
         """Generic continuous numeric dynamics ``dx/dt = f(x, u, env)``."""
-        context = {} if disturbances is None else disturbances
+        context = self._resolve_disturbances({} if disturbances is None else disturbances)
         return self._dynamics(self.state_vector(x), self.action_vector(u), context)
 
     def output_schema(self):
@@ -341,3 +367,39 @@ class PhysicsModelBase:
             }
         )
         return env
+
+
+def pid_step(
+    measurement,
+    reference,
+    *,
+    integral,
+    previous_measurement,
+    kp,
+    ki,
+    kd,
+    bias,
+    dt,
+    low,
+    high,
+):
+    """Compute one PID action and integral without changing the supplied state."""
+    error = reference - measurement
+    derivative = (
+        np.zeros_like(measurement)
+        if previous_measurement is None
+        else (measurement - previous_measurement) / dt
+    )
+    candidate_integral = integral + ki @ error * dt
+    raw = bias + kp @ error + candidate_integral - kd @ derivative
+    clipped = np.clip(raw, low, high)
+    correction = ki @ error
+    accept = np.logical_or(
+        np.isclose(raw, clipped),
+        np.logical_or(
+            np.logical_and(raw > high, correction < 0.0),
+            np.logical_and(raw < low, correction > 0.0),
+        ),
+    )
+    accepted_integral = np.where(accept, candidate_integral, integral)
+    return clipped.astype(np.float32), accepted_integral
